@@ -12,3 +12,4 @@ Robot/include/device_key.h
 *.pem
 *.key
 .vscode/*.log
+video/
