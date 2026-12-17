@@ -1,0 +1,14 @@
+.venv/
+.cache/
+**/.pio/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+Logs/
+Models/local/
+99.drafts/
+.keys/
+Robot/include/device_key.h
+*.pem
+*.key
+.vscode/*.log
