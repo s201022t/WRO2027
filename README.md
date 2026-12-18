@@ -1,1 +1,98 @@
 # WRO2027
+
+MOTION 2350 Pro の制御、XIAO nRF52840 の BLE 中継、PC での記録・同定・検証を一つのリポジトリで扱う。方針は [統合指示書](WRO2027_MASTER_DEVELOPMENT.txt)、検証範囲は [台帳](REVIEW_STATUS.md)、再開点は [引継ぎ](SESSION_HANDOFF.md) を参照。
+
+**既定は Passive、enable=false、powerVerified=false、左右の mm/count は未設定。** 起動や通信で駆動しない。試験は物理開始ごとに1回。実機での電流・発熱・制動・停止応答と通信の確認は未実施。基板のモーター用テストボタンは全速動作し得るため開始スイッチに使わない。独立した物理電源遮断手段を確保する。[Cytron データシート](https://akizukidenshi.com/goodsaffix/MOTION-2350-PRO%20Datasheet.pdf)
+
+## Windows での準備と検証
+
+Git、Python 3.12 x64、PowerShell を使用。ルートで次を実行する。初回の依存取得にはネットワークが必要。仮想環境作成時に py がない場合は実在する Python 3.12 の絶対パスを指定する。
+
+```powershell
+. ./Tools/env.ps1
+py -3.12 -m venv .venv
+. ./Tools/env.ps1
+python -m pip install -r requirements.txt
+$env:OPENBLAS_NUM_THREADS='1'
+$env:QT_QPA_PLATFORM='offscreen'
+python -m pytest -q Tests
+pio run -d Robot -e motion2350 -j 2
+pio run -d Robot -e single -j 2
+pio run -d Bridge -e xiao -j 2
+python -m App.session --help
+```
+
+以後は各シェルで `. ./Tools/env.ps1` を実行。ホスト C++17 テストは CXX、g++、clang++、Windows の ziglang の順で選ぶ。Zig は初回にランタイムをコンパイルする。制御とログ互換性のみなら `python -m pytest -q Tests/test_firmware.py`。CI は Linux でホスト試験と3ビルドを実施する構成。ビルド結果は各プロジェクトの `.pio/build/<環境名>/` に置く。通常のビルド・テストに秘密鍵、実機、カメラは不要。
+
+## 基板の割当と確認
+
+[RP2350 仕様](https://www.raspberrypi.com/products/rp2350/)、[基板ピン図](https://akizukidenshi.com/goodsaffix/MOTION-2350-PRO%20Datasheet.pdf#page=5)、[ボタン例](https://www.cytron.io/tutorial/get-started-motion-2350-pro-arduinoide-press-the-buttons)、[RGB 例](https://github.com/CytronTechnologies/Cytron-MOTION-2350-PRO/blob/main/examples/circuitpython/rgb_led/rgb_led_example_2.py) と PlatformIO のボード定義を照合。配線と基板リビジョンは現物優先。
+
+|資源|コード上の割当|実機確認|
+|---|---|---|
+|RP2350A|Cortex-M33、150 MHz、チップ SRAM 520 KiB、ビルド表示上限 512 KiB|Core1 は別 8 KiB スタック。静的使用量にヒープと実行時の高水位を加えて確認|
+|駆動|左 M2 GP10/11 PWM5、右 M1 GP8/9 PWM4、10 kHz。GP12–15 は Low|左右極性、PWM ゼロ時の挙動、逆電流。電気的ブレーキは仮定しない|
+|エンコーダ|左 GP18/19、右 GP16/17。PIO0 SM0/1、Edge・Substep 時は PIO1 SM0/1 も使用|A/B 電圧、符号、4逓倍、欠落、低速パルス間隔|
+|外付け IMU|I2C0 GP0/1、400 kHz、0x68、MPU-6050 互換設定|型番、WHO_AM_I、向き、ODR と安定時間。未接続時は開始禁止|
+|ライン|左 S0 から GP29/28/27/26。ADC0→3 の巡回から逆順に復元。DMA 1 ch、2面、変換間隔設定 32 µs|ADC3 の VIN SENSE ジャンパー競合を必ず確認。電圧は未測定。逐次読出しとの比較、整定、ノイズ、時刻差|
+|サーボ|GP2/3/6/7、PWM1/3、50 Hz、既定無効|外部電源、共通 GND、機械端、干渉、反力、完了検知。逐次のみ|
+|通信|UART1 Serial2 GP4 TX/GP5 RX、115200、XIAO Serial1 と交差接続|3.3 V 信号、共通 GND、BLE 名 MotionLab。競技時は XIAO も停止・取り外し|
+|操作|GP20 開始・通常停止、GP21 割込み停止、GP23 RGB 2灯に PIO2 1 SM|押下は Low。実際の LED 色順、停止応答を確認|
+
+## 初回立ち上げと停止
+
+1. 駆動電源を切り、購入品の定格と配線を確認する。モーターの12 V 表示と24 V 表は矛盾している。62 mm 径、170 mm トレッド、422.4 count/rev、0.461 mm/count、ライン前方70 mm は設計値・仮説。購入品の電圧、電源保護、電流、温度を確認するまで出力を許可しない。拘束試験や瞬時逆転は行わない。
+2. 署名用に `python Tools/keygen.py` を一度実行。秘密鍵 `.keys/operator.key` と公開鍵ヘッダー `Robot/include/device_key.h` は Git 対象外。秘密鍵のアクセス権とバックアップを管理する。同じ鍵で再実行すると公開鍵を再生成する。登録は公開鍵入り Robot を USB から書き込む。対象基板を1台ずつ確認し `pio run -d Robot -e motion2350 -t upload`、XIAO は `pio run -d Bridge -e xiao -t upload`。失効・紛失時は旧鍵を安全に隔離し、新規生成した公開鍵入りビルドを USB 登録する。無線による鍵変更はない。
+3. 静止状態で起動。USB シリアル 115200 の `?` で状態と故障番号を読む。校正中は青、READY は緑、転送待ち・更新中は橙、取得中は水色、FAULT は赤の点滅回数で原因を示す。番号は [Fault 列挙](Robot/include/control.h) の Good=0 からの順。異常は電源を安全に切り、原因を点検してから本体をリセットする。復帰後も物理押下が必要。
+4. `calibrate()` は停止中の Core0 でのみ実行。USB の `c` で再実行できる。新規ジャイロ400点の平均、分散、前後半の差、車輪静止を確認し、動けば窓を再取得。2.5秒で打ち切る。1秒以内は目標。診断の ready_ms は MCU 起動時刻基準。姿勢・車輪の走行原点は走行ごとに独立。校正品質・版はログ受信時に PC に保存する。
+5. Passive で4個すべてを白地に置き `w`、黒地に置き `b`。各64点の平均・ばらつきを確認し、出力された参照値を [settings.h](Robot/include/settings.h) へ手動転記する。走行中の閾値更新はない。25 mm 幅のラインを横方向に走査し、中央2個の感度・極性、センサー高さ、実際の前方距離を確認する。
+6. GP20 を解放してから押す。開始前に50 ms 解放と35 ms 押下が必要。走行中の新規押下で出力を50 ms でゼロへ下げ、車輪と角速度の静止を確認する。GP21 は独立して PWM をゼロにし、FAULT をラッチする。出力停止から機械停止までの距離は未測定。通常中断も学習成功に数えない。
+7. Passive のまま車輪を複数回転して符号と counts/rev、既知の移動距離と左右回転から荷重時の mm/count とトレッドを測る。GP21、電源、IMU、モーター極性を検証し、人が承認した後だけ `powerVerified`、`enable`、`mode`、校正・ゲインを設定する。AutoFF は左右同時の正逆 Ramp/Step 計8回、後半4回は振幅90%。励振上限20%、通常上限30%。トレッドや安全上限を自動変更しない。
+
+## 記録、評価、適用
+
+```powershell
+python -m App.session inspect
+python -m App.session collect --board <16桁の機体ID> --profile passive01 --runs 1
+python -m App.session collect --board <機体ID> --profile ff01 --runs 8 --conditions conditions.json
+python -m App.session tune --board <機体ID> --profile track01 --plan plan.json
+python -m App.session verify artifacts/models/<版> --board <機体ID> --logs Logs/<機体ID>/track01
+```
+
+山括弧の箇所を実際の値に置き換える。複数の MotionLab があるときは接続コマンドに `--address` を付ける。collect は現在のモードを記録する。各試験で確認済みの初期位置へ人が戻し、周囲を確認し、CLI の開始待ち表示を確認後に GP20 を押す。PC から開始・自動復帰はできない。安全異常時は再試験を止める。
+
+collect の `--conditions` は任意。次の例の conditions の値だけを JSON ファイルに保存して指定する。路面、負荷、電池、測定日、タイヤなど既知の条件を記録し、条件が変われば profile を分ける。
+
+tune は鍵登録済み Track の固定軌道、保存済み基準設定、起動校正の一致が前提。次はファイル形式の例。ID・ハッシュは inspect から、探索範囲と許容値は安全確認した試験条件から**事前に**決める。数値は実機の推奨値ではない。
+
+```json
+{
+  "firmware": "<inspectのfirmware>",
+  "config_sha256": "<inspectのconfig_sha256>",
+  "conditions": {"calibration":"fixture01", "load":"A", "surface":"mat01", "day":"day01", "battery":"A"},
+  "target_mm": 500, "target_deg": 0, "duration_s": 2,
+  "tune": {"bounds":{"kpL":[0.001,0.002],"kpR":[0.001,0.002]}, "max_step":0.05, "budget":8, "method":"ei"},
+  "limits": {"distance_error_mm":1, "angle_error_deg":0.3, "stop_speed":10, "stop_rate":3, "improvement":0.05},
+  "save": false
+}
+```
+
+* 物理 FF と固定制御を基準にする。AutoFF の同定値は候補であり、初回の設定は人が点検する。探索は同一群の1〜4変数。速度 PI、位置・姿勢、FF を分ける。安全範囲に対する変更割合 max_step は最大0.1、探索予算6〜30本は基準5本を含む。比較用の random は同じ予算で別プロファイルを使う。
+* 送信は署名付きの全21係数。READ で照合してから再試験。選択後は基準と候補を5対交互に走行し、未使用の別5対で最終判定する。精度、飽和、時間中央値・P95、ペア改善率の95%区間を確認。判定不能・悪化時は基準へ戻す。save が true かつ全条件を通過した場合にのみ SAVE し保存世代と CRC を照合する。少数試行で99%成功や別日・別負荷への汎化を保証しない。
+* カメラは任意。内部の距離・角度は車輪とジャイロの推定。横ずれ、空転量、絶対位置は外部測定なしでは不明。残差モデルと ILC は解析限定。走行中の学習や毎回の再ビルドは行わない。
+* 探索・比較・最終試験で各走行の許容値を判定する。違反時は次の試走を要求せず基準への復元を試みる。機体異常は HALTED を優先する。各走行の `Logs/<board>/<profile>/analysis/run_*.json` で trial.internal の推定精度、metrics.phases の時間内訳と遷移、diagnostics の校正・欠落、proposal の候補を参照できる。取得できた項目だけを使う。
+
+## 中断、復旧、共有
+
+* 原本、CSV、メタデータ、checkpoint は `Logs/<board>/<profile>/`、SQLite と候補モデルは `Models/local/<board>/<profile>/`。CRC32、SHA-256、機体・起動・走行 ID、設定を照合し、保存済みファイルの検査後に ACK する。PC 停止や切断時は同じ機体・引数・プランで再実行する。別機体、別起動、異なる設定、破損時は上書きせず点検する。途中の無線設定は電源再投入で最後の保存設定へ戻る。機体 RAM にしかない未転送分は機体電源断で失われるため、未受信のまま電源を切らない。安全上の電源遮断を最優先する。
+* HALTED は原因点検と再設定照合後に新しい profile を使う。RESTORED は基準への復元、SAVED は保存結果の照合済み。署名は書き込み要求に対するもので、無線の秘匿性や相手機体の暗号学的認証を保証しない。
+* 小さい評価 JSON と manifest を `artifacts/models/<版>/` に出力する。verify は無線接続せず、--logs なしでも版・機体・設定と採用時の判定を照合できる。--logs 指定時は原本と条件を照合し、内部指標のある走行を再計算する。結果の recomputed_runs が再計算した件数。故障などで指標のない走行は原本照合に限る。共有前に個人情報を点検し、必要な数値モデルのみ版・出典とともに管理する。秘密鍵・大量原本は Git 対象外。ハッシュは真正性の保証にはならない。
+* C++ 変更時だけ `python Tools/upload.py Robot/.pio/build/motion2350/firmware.bin --board <機体ID>`。登録鍵、対象、保留ログなし、停止中を確認する。START・各 DATA・END を署名し、機体で最終 SHA-256、再起動後にビルド ID と READY を確認する。中断・不一致時は再走行せず本体を点検し、必要なら既知の安全な版を USB で復旧する。別ビルドの設定スロットは取り込まない。
+
+## 周期と走行の比較
+
+Core0 が入力取得、推定、追従、制動、出力を担当する。Core1 は事前計画、固定長キュー消費、停止中の UART、設定・OTA を担当する。単コア比較用の single は同じピンと制御ロジックを使う。両版とも Passive の READY で USB から `t` を送り、次の物理押下で120秒間記録する。通常は6秒。各版で同じセンサー・配線・負荷を使い、期限超過、欠落、実行時間 P99.9、最大、左右速度推定遅延を比較する。目標は1 ms 周期、超過・欠落ゼロ、P99.9 が500 µs以下、最大1000 µs未満。受動試験後に制御・サーボ負荷時も測る。
+
+V2 は32 B ヘッダーと56 B 行、Program はライン情報を含め68 B 行。Track は1 ms間隔で最大8000行（448032 B）、Program は20 ms間隔で最大6000行（408032 B）。制御周期は共に1 ms。V1 の48 B 行も読める。区間別の低速・制動・整定・保持・アーム待ちを重複なく集計する。間引き区間内のイベント時刻は推定値。
+
+[program.h](Robot/include/program.h) で競技手順を書く。連続区間は直前動作の直後に `pass()`、精密停止は `stop()`、短い整定は `quick()`、限時保持は `hold({秒, kp, kd, cap})`。spin は停止接続とし、無効な通過を開始前に拒否する。tlineL/R は指定回数目の対象分岐または横線を検出後、前方距離と検出遅延、停止オフセットを考慮した車軸位置を狙う。T字と十字の確定分類はしない。後進は通常走行だけ。競技は検証済み設定をソースに固定し Program、wireless=false、XIAO 停止、PC なしで物理開始する。2027年公式規則公開後に国内条件を再確認する。

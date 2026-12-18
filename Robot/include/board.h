@@ -13,6 +13,37 @@
 namespace board {
 constexpr bool ages=cfg::estimator==ml::Estimate::Edge || cfg::estimator==ml::Estimate::Substep;
 constexpr unsigned servoPins[]={2,3,6,7};
+// Two onboard pixels on GP23. One independent SM, no timers or CPU
+// bit-banging. A full FIFO only delays an indication, never a stop.
+inline int pixelSm=-1;
+inline void initPixels() {
+    static const uint16_t ops[]={
+        uint16_t(pio_encode_out(pio_x,1) | pio_encode_delay(2)),
+        uint16_t(pio_encode_jmp_not_x(3) | pio_encode_sideset(1,1) | pio_encode_delay(2)),
+        uint16_t(pio_encode_jmp(0) | pio_encode_sideset(1,1) | pio_encode_delay(3)),
+        uint16_t(pio_encode_nop() | pio_encode_delay(3))
+    };
+    static const pio_program pixels={ops,4,-1};
+    if (!pio_can_add_program(pio2,&pixels)) return;
+    pixelSm=pio_claim_unused_sm(pio2,false);
+    if (pixelSm<0) return;
+    unsigned offset=pio_add_program(pio2,&pixels);
+    auto c=pio_get_default_sm_config();
+    sm_config_set_wrap(&c,offset,offset+3);
+    sm_config_set_sideset(&c,1,false,false);
+    sm_config_set_sideset_pins(&c,23);
+    sm_config_set_out_shift(&c,false,true,24);
+    sm_config_set_clkdiv(&c,float(clock_get_hz(clk_sys))/8000000.f);
+    pio_gpio_init(pio2,23);
+    pio_sm_set_consecutive_pindirs(pio2,pixelSm,23,1,true);
+    pio_sm_init(pio2,pixelSm,offset,&c);
+    pio_sm_set_enabled(pio2,pixelSm,true);
+}
+inline void show(uint32_t grb) {
+    if (pixelSm<0 || !pio_sm_is_tx_fifo_empty(pio2,pixelSm)) return;
+    pio_sm_put(pio2,pixelSm,grb<<8);
+    pio_sm_put(pio2,pixelSm,grb<<8);
+}
 inline void drive(unsigned pin, int duty) {
     // One register write updates both H-bridge inputs on the same PWM slice.
     pwm_set_both_levels(pwm_gpio_to_slice_num(pin),duty>0?duty:0,duty<0?-duty:0);
@@ -105,13 +136,13 @@ inline bool reflect(uint16_t* samples) {
 // negative unchanged loop count. Each unchanged pass costs 11 SM clocks.
 inline bool initAge() {
     static const uint16_t ops[]={
-        pio_encode_mov(pio_isr,pio_null), pio_encode_in(pio_pins,2),
-        pio_encode_mov(pio_y,pio_isr), pio_encode_jmp_x_ne_y(11),
-        pio_encode_mov(pio_x,pio_osr), pio_encode_jmp_x_dec(6),
-        pio_encode_mov(pio_osr,pio_x), pio_encode_mov(pio_isr,pio_x),
-        pio_encode_push(false,false), pio_encode_mov(pio_x,pio_y), pio_encode_jmp(0),
-        pio_encode_mov(pio_x,pio_y), pio_encode_mov(pio_osr,pio_null),
-        pio_encode_mov(pio_isr,pio_null), pio_encode_push(false,false), pio_encode_jmp(0)
+        uint16_t(pio_encode_mov(pio_isr,pio_null)), uint16_t(pio_encode_in(pio_pins,2)),
+        uint16_t(pio_encode_mov(pio_y,pio_isr)), uint16_t(pio_encode_jmp_x_ne_y(11)),
+        uint16_t(pio_encode_mov(pio_x,pio_osr)), uint16_t(pio_encode_jmp_x_dec(6)),
+        uint16_t(pio_encode_mov(pio_osr,pio_x)), uint16_t(pio_encode_mov(pio_isr,pio_x)),
+        uint16_t(pio_encode_push(false,false)), uint16_t(pio_encode_mov(pio_x,pio_y)), uint16_t(pio_encode_jmp(0)),
+        uint16_t(pio_encode_mov(pio_x,pio_y)), uint16_t(pio_encode_mov(pio_osr,pio_null)),
+        uint16_t(pio_encode_mov(pio_isr,pio_null)), uint16_t(pio_encode_push(false,false)), uint16_t(pio_encode_jmp(0))
     };
     static const pio_program timer={ops,16,0};
     if (!pio_can_add_program(pio1,&timer)) return false;
@@ -129,7 +160,7 @@ inline bool encoder(unsigned sm, unsigned low) {
     pio_sm_init(pio0,sm,18,&c);
     pio_sm_put(pio0,sm,(gpio_get_all()>>low)&3);
     pio_sm_exec(pio0,sm,pio_encode_pull(false,true));
-    pio_sm_exec(pio0,sm,pio_encode_mov(pio_y,pio_null));
+    pio_sm_exec(pio0,sm,uint16_t(pio_encode_mov(pio_y,pio_null)));
     pio_sm_set_enabled(pio0,sm,true);
     if (ages) {
         pio_sm_claim(pio1,sm);
@@ -137,8 +168,8 @@ inline bool encoder(unsigned sm, unsigned low) {
         sm_config_set_in_pins(&a,low);
         sm_config_set_in_shift(&a,false,false,32);
         pio_sm_init(pio1,sm,0,&a);
-        pio_sm_exec(pio1,sm,pio_encode_mov(pio_osr,pio_null));
-        pio_sm_exec(pio1,sm,pio_encode_mov(pio_x,pio_null));
+        pio_sm_exec(pio1,sm,uint16_t(pio_encode_mov(pio_osr,pio_null)));
+        pio_sm_exec(pio1,sm,uint16_t(pio_encode_mov(pio_x,pio_null)));
         pio_sm_set_enabled(pio1,sm,true);
     }
     return true;

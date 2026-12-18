@@ -43,6 +43,11 @@ static void safety() {
         prior=o.l;
     }
     assert(ramp.step(ramp.start+50000,o) && o.l==0 && o.r==0);
+    for (unsigned i=0;i<29;++i) assert(ramp.stopped(90000+i*1000,1000,true)==ml::Good);
+    assert(ramp.stopped(119000,1000,false)==ml::Good);
+    assert(ramp.stopped(120000,1000,true)==ml::Good);
+    assert(ramp.stopped(149000,29000,true)==ml::Aborted);
+    assert(ramp.stopped(1000000,1000,false)==ml::UnsafeStop);
     ml::DriveGuard guard;
     assert(guard.check(0,100,1,149999)==ml::Good && guard.check(0,100,1,1)==ml::Stalled);
     assert(ml::countDelta(1,0xffffffff)==2 && ml::countDelta(0xffffffff,1)==-2);
@@ -66,6 +71,16 @@ static void calibration() {
 }
 
 static void queue() {
+    ml::StoppedSettings<ml::Settings> settings(ml::Settings{});
+    const auto& first=settings.read();
+    auto next=first;
+    next.left.kp=.002f;
+    next.right.kp=.001f;
+    settings.publish(next);
+    assert(settings.generation()==1 && first.left.kp==0 && first.right.kp==0);
+    assert(settings.read().left.kp==.002f && settings.read().right.kp==.001f);
+    settings.publish(ml::Settings{});
+    assert(settings.generation()==2 && settings.read().left.kp==0);
     ml::Spsc<unsigned,4> ring;
     unsigned item;
     for (unsigned i=0;i<4;++i) assert(ring.push(i));

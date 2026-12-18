@@ -105,7 +105,7 @@ def owner(directory):
 
 
 class Session:
-    def __init__(self, root, board, profile, *, plan=None, runs=1):
+    def __init__(self, root, board, profile, *, plan=None, runs=1, conditions=None):
         require(re.fullmatch("[0-9a-f]{16}", board), "board は16桁の16進数です")
         require(re.fullmatch("[A-Za-z0-9_-]{1,64}", profile), "profile 名が不正です")
         self.root = Path(root)
@@ -117,6 +117,10 @@ class Session:
         self.profile = profile
         self.board = board
         contract = dict(board=board, profile=profile, plan=plan, runs=runs)
+        if conditions is not None:
+            require(plan is None and isinstance(conditions, dict) and conditions,
+                    "collect の試験条件は空でない JSON オブジェクトで指定してください")
+            contract["conditions"] = conditions
         self.state = dict(schema=1, contract=contract, phase="IDENTIFY", trials=[],
                           stage="search" if plan is not None else "collect", reports={})
         if self.path.exists():
@@ -161,11 +165,14 @@ class Session:
         d = self.state
         ctx = dict(profile=self.profile + "-" + d["stage"], stage=d["stage"], role=d["role"],
                    params=d["expected"], config_sha256=config_hash(d["expected"]),
-                   received_at=d["received_at"], conditions=(self.plan or {}).get("conditions", {}),
+                   received_at=d["received_at"], conditions=(self.plan or d["contract"]).get("conditions", {}),
                    diagnostics=d["diagnostics"], calibration_id=d["diagnostics"].get("calibration_version"),
                    trajectory_id=sha(encode(d["route"])), voltage=None, external_position_mm=None)
         if d["stage"] == "search":
             ctx["tune"] = self.plan["tune"] | dict(limits=self.plan["limits"])
+        elif self.plan is not None:
+            # Holdout runs must enforce the same limits without enabling new proposals.
+            ctx["assessment_limits"] = self.plan["limits"]
         return ctx
 
     def apply(self, params, role, *, restore=False):
@@ -196,6 +203,12 @@ class Session:
                         sha256=meta["sha256"], meta_sha256=d["metadata_hash"],
                         config_sha256=meta["config_sha256"], status=status, version=result["version"],
                         failure=result.get("failure"), internal=internal)
+        analysis = self.folder / "analysis"
+        analysis.mkdir(exist_ok=True)
+        records.write_json(analysis / (base.name + ".json"), dict(
+            schema=1, trial=evidence, diagnostics=meta["diagnostics"],
+            metrics={k: v for k, v in metrics.items() if k != "internal"},
+            proposal=result["proposal"]), immutable=True)
         d["trials"].append(evidence)
         print(f"{meta['id']:08x} {status} {result['message']}", flush=True)
         if meta["fault"] or meta["miss"] or result.get("failure") == "safety":
@@ -346,7 +359,87 @@ class Session:
         return 2 if d["phase"] == "HALTED" else 0
 
 
+def verify_report(directory, board, logs=None):
+    """Verify portable evidence offline. No BLE discovery, model fitting or writes."""
+    from .learning import compare
+    from .learning.logs import read_rows
+    from .learning.quality import internal, passes, tolerances
+
+    directory = Path(directory)
+    manifest = json.loads((directory / "manifest.json").read_bytes())
+    raw = (directory / "evaluation.json").read_bytes()
+    digest = sha(raw)
+    require(digest == manifest["evaluation_sha256"] and digest[:20] == manifest["version"]
+            and directory.name == manifest["version"], "評価ハッシュまたは版が不一致です")
+    d = json.loads(raw)
+    plan = d["contract"]["plan"]
+    require(board == d["contract"]["board"] == manifest["board"] and
+            manifest["firmware"] == d["firmware"] == plan["firmware"]
+            and manifest["plan"] == plan and d["phase"] == manifest["status"] in TERMINAL
+            and manifest["parent"] == config_hash(d["baseline"]) == plan["config_sha256"],
+            "機体・設定・試験条件が一致しません")
+    trials = d["trials"]
+    require(len({r["run"] for r in trials}) == len(trials), "走行重複")
+    recomputed = 0
+    if logs is not None:
+        sources = {}
+        for path in Path(logs).glob("run_*.json"):
+            if path.name.endswith(".vision.json"):
+                continue
+            meta = json.loads(path.read_bytes())
+            require(meta["run_uuid"] not in sources, "原本の走行 ID が重複しています")
+            sources[meta["run_uuid"]] = path.with_suffix("")
+        for r in trials:
+            require(r["run"] in sources, "対応する原本がありません")
+            base = sources[r["run"]]
+            meta = records.verify(base, r["meta_sha256"])
+            require(meta["sha256"] == r["sha256"] and meta["board"] == board
+                    and meta["firmware"] == d["firmware"] and meta["boot_id"] == d["boot"]
+                    and meta["conditions"] == plan["conditions"] and meta["stage"] == r["stage"]
+                    and meta["role"] == r["role"] and
+                    config_hash(meta["params"]) == r["config_sha256"], "原本の条件が異なります")
+            # A fault can have a valid archive but no usable Track measurements.
+            if r["internal"]:
+                actual = internal(meta, read_rows(base, meta))
+                expected = r["internal"]
+                require(actual.keys() == expected.keys() and all(
+                    (numeric(expected[k]) and math.isclose(v, expected[k], rel_tol=1e-10, abs_tol=1e-12))
+                    if numeric(v) else v == expected[k] for k, v in actual.items()),
+                    "原本から走行指標を再現できません")
+                recomputed += 1
+    if d["phase"] == "SAVED":
+        require(plan["save"] and manifest["adopted"] == d["expected"] == d["selected"] and
+                d["saved_generation"] == d["generation"]+1, "採用情報不一致")
+        search = trials[:-20]
+        caps = tolerances(plan["limits"])
+        require(6 <= len(search) <= plan["tune"]["budget"] and
+                [r["stage"] for r in trials] == ["search"]*len(search)+["validation"]*10+["final"]*10
+                and all(r["role"] == "baseline" and r["config_sha256"] == manifest["parent"]
+                        for r in search[:5])
+                and any(r["role"] == "probe" and r["config_sha256"] == config_hash(d["selected"])
+                        for r in search[5:]), "探索試験の基準または候補が不一致です")
+        require(len({r["internal"]["run_id"] for r in trials}) == len(trials)
+                and all(not r["failure"] and passes(r["internal"], caps) for r in trials),
+                "内部評価の重複または許容値違反です")
+        for stage in ("validation", "final"):
+            group = [r for r in trials if r["stage"] == stage]
+            require([r["role"] for r in group] == ["baseline", "selected"]*5 and all(
+                r["config_sha256"] == config_hash(d[r["role"]]) and not r["failure"] for r in group),
+                "交互試験の条件不一致")
+            pairs = [(a["internal"], b["internal"]) for a, b in zip(group[::2], group[1::2])]
+            report = compare(pairs, plan["limits"], final=stage == "final")
+            require(report["pass_gate"] and report == d["reports"][stage], "採否判定を再現できません")
+    else:
+        require(manifest["adopted"] is None, "未採用設定が採用扱いです")
+    return {"status": d["phase"], "version": manifest["version"], "board": board,
+            "firmware": d["firmware"], "runs": len(trials), "raw_verified": logs is not None,
+            "recomputed_runs": recomputed}
+
+
 async def run(args):
+    if args.action == "verify":
+        print(encode(verify_report(args.directory, args.board, args.logs)).decode(), end="")
+        return 0
     if args.action == "inspect":
         async with wire.connect(args.address) as link:
             s = await link.info()
@@ -362,7 +455,11 @@ async def run(args):
     with owner(wire.ROOT / "Logs" / args.board):
         plan = json.loads(args.plan.read_text("utf-8-sig")) if args.action == "tune" else None
         require(args.action != "tune" or isinstance(plan, dict), "plan が必要です")
-        session = Session(wire.ROOT, args.board, args.profile, plan=plan, runs=getattr(args, "runs", 1))
+        source = getattr(args, "conditions", None)
+        conditions = json.loads(source.read_text("utf-8-sig")) if source else None
+        require(not source or conditions is not None, "試験条件が空です")
+        session = Session(wire.ROOT, args.board, args.profile, plan=plan, runs=getattr(args, "runs", 1),
+                          conditions=conditions)
         for retry in range(6):
             if session.state["phase"] in TERMINAL:
                 break
@@ -380,6 +477,10 @@ async def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
+    verify = actions.add_parser("verify", help="共有評価をオフラインで再検証")
+    verify.add_argument("directory", type=Path)
+    verify.add_argument("--board", required=True, type=str.lower)
+    verify.add_argument("--logs", type=Path, help="対応する走行原本フォルダ")
     for action in ("inspect", "collect", "tune"):
         cmd = actions.add_parser(action)
         cmd.add_argument("--address", default="")
@@ -390,6 +491,7 @@ def main():
             cmd.add_argument("--plan", type=Path, required=True)
         elif action == "collect":
             cmd.add_argument("--runs", type=int, default=1, choices=range(1, 301), metavar="N")
+            cmd.add_argument("--conditions", type=Path, help="路面・負荷・電池などの試験条件 JSON")
     try:
         return asyncio.run(run(parser.parse_args()))
     except (OSError, ValueError, TypeError, KeyError, KeyboardInterrupt) as exc:

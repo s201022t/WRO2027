@@ -11,7 +11,7 @@ import pytest
 
 from App.communication import records, wire
 from App.communication.wire import Op, PARAM_FORMAT, PARAMS, pack_settings
-from App.session import Session, candidate, config_hash, crc, owner, validate_plan
+from App.session import Session, candidate, config_hash, crc, owner, validate_plan, verify_report
 
 BOARD = "3132333435363738"
 BASELINE = dict(zip(PARAMS, PARAM_FORMAT.unpack(PARAM_FORMAT.pack(
@@ -119,6 +119,27 @@ def test_same_budget_interleaved_trials_and_lost_set_save_ack(tmp_path):
     assert run_session(tmp_path, dev) == state and dev.actions.count(Op.SAVE) == 1
     manifest = next((tmp_path / "artifacts/models").glob("*/manifest.json"))
     assert json.loads(manifest.read_bytes())["adopted"] == dev.settings_now != BASELINE
+    assert verify_report(manifest.parent, BOARD)["runs"] == 26
+    checked = verify_report(manifest.parent, BOARD, dev.session.folder)
+    assert checked["raw_verified"] and checked["recomputed_runs"] == 26
+    with pytest.raises(ValueError):
+        verify_report(manifest.parent, "deadbeefdeadbeef")
+    report = manifest.parent / "evaluation.json"
+    report.write_bytes(report.read_bytes()+b" ")
+    with pytest.raises(ValueError, match="ハッシュ"):
+        verify_report(manifest.parent, BOARD)
+
+
+def test_verify_recomputes_metrics_even_if_report_hash_is_updated(tmp_path):
+    dev = Device()
+    state = run_session(tmp_path, dev)
+    # Repack an incorrect derived value that does not participate in the adoption gate.
+    state["trials"][0]["internal"]["speed_mae"] += 1
+    dev.session.finish()
+    directory = tmp_path / "artifacts/models" / records.sha(records.encode(state))[:20]
+    assert verify_report(directory, BOARD)["recomputed_runs"] == 0
+    with pytest.raises(ValueError, match="走行指標"):
+        verify_report(directory, BOARD, dev.session.folder)
 
 
 def test_degradation_on_unseen_runs_restores_full_baseline(tmp_path):
@@ -129,6 +150,53 @@ def test_degradation_on_unseen_runs_restores_full_baseline(tmp_path):
     assert not state["reports"]["final"]["pass_gate"]
     assert state["phase"] == "RESTORED" and dev.settings_now == BASELINE
     assert Op.SAVE not in dev.actions
+
+
+@pytest.mark.parametrize(("stage", "count"), [("validation", 8), ("final", 18)])
+def test_first_out_of_tolerance_run_ends_comparison(tmp_path, stage, count):
+    class Inaccurate(Device):
+        async def info(self):
+            s = await super().info()
+            d = self.session.state
+            if d["phase"] == "WAIT_LOCAL_START" and d["stage"] == stage and d["role"] == "selected":
+                # A clean frame with a 0.5 degree yaw error, exceeding the 0.3 degree limit.
+                struct.pack_into("<f", self.payload, len(self.payload)-records.ROW_V2.size+12, .5)
+                self.s = replace(s, log_crc=zlib.crc32(self.payload))
+            return self.s
+
+    dev = Inaccurate()
+    state = run_session(tmp_path, dev)
+    assert state["phase"] == "RESTORED" and dev.settings_now == BASELINE
+    assert Op.SAVE not in dev.actions and len(state["trials"]) == count
+    trial = state["trials"][-1]
+    assert trial["failure"] == "performance" and trial["internal"]["angle_error_deg"] == .5
+    report = json.loads((dev.session.folder / "analysis" / (state["base"] + ".json")).read_bytes())
+    assert report["trial"] == trial and report["metrics"]["phases"]["total_s"] > 0
+    assert not report["proposal"]
+
+
+def test_collect_conditions_and_analysis_survive_restart(tmp_path, monkeypatch):
+    dev = Device()
+    conditions = {"load": "A", "day": "day1", "surface": "mat1"}
+    dev.session = Session(tmp_path, BOARD, "trial", conditions=conditions)
+    checkpoint = dev.session.checkpoint
+
+    def interrupt_after_analysis(phase, **changes):
+        if phase == "COLLECTED":
+            raise OSError("interrupted")
+        checkpoint(phase, **changes)
+
+    monkeypatch.setattr(dev.session, "checkpoint", interrupt_after_analysis)
+    with pytest.raises(OSError, match="interrupted"):
+        asyncio.run(dev.session.sync(dev))
+    with pytest.raises(ValueError, match="別の試験条件"):
+        Session(tmp_path, BOARD, "trial", conditions={"load": "B"})
+    dev.session = Session(tmp_path, BOARD, "trial", conditions=conditions)
+    asyncio.run(dev.session.sync(dev))
+    d = dev.session.state
+    assert dev.actions == [Op.ACK] and d["phase"] == "COLLECTED" and len(d["trials"]) == 1
+    meta = records.verify(dev.session.folder / d["base"], d["metadata_hash"])
+    assert meta["conditions"] == conditions
 
 
 def test_hardware_fault_stops_without_new_settings(tmp_path):

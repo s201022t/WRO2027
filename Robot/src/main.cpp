@@ -35,8 +35,9 @@ bool emergencyActive() {
 enum class Job : uint32_t { Idle, Init, Service, Prepare, Collect, Drain };
 std::atomic<Job> job{Job::Idle};
 bool planReady=false;
+bool bench=false;
 uint32_t lastSnapshotMs=0;
-uint32_t configGeneration=0, planGeneration=0;
+uint32_t planGeneration=0;
 float bias=0;
 unsigned trial=0;
 uint32_t sessionTag=0;
@@ -48,7 +49,7 @@ bool validPlan(cfg::Mode mode) {
     if (mode!=cfg::mode && !(mode==cfg::Passive && cfg::mode==cfg::Track)) return false;
     if (mode==cfg::Passive) return true;
     if (!cfg::enable) return false;
-    const auto& c=activeSettings;
+    const auto& c=settingsBank.read();
     if (mode==cfg::Track || mode==cfg::Program) {
         if (!ml::validSettings(c) || c.cap>cfg::c.cap) return false;
         // Reinitialise in place. A complete Program may exceed a core stack.
@@ -73,7 +74,7 @@ void worker(Job task) {
     if (task==Job::Service && cfg::wireless) serve();
     if (task==Job::Prepare) {
         planReady=validPlan(selectedMode);
-        planGeneration=configGeneration;
+        planGeneration=settingsBank.generation();
     }
 #ifndef MOTION_SINGLE_CORE
     if (task==Job::Collect) {
@@ -128,7 +129,7 @@ void lineDetails(ml::ProgramSample& row,const ml::LineTracker& line,uint8_t lag)
 void acquire() {
     auto& d=dataLog;
     const auto mode=selectedMode;
-    const auto& c=activeSettings;
+    const auto& c=settingsBank.read();
     const bool passive=mode==cfg::Passive;
     const bool program=mode==cfg::Track || mode==cfg::Program;
     const cfg::Mode shape=mode==cfg::AutoFF ? ((trial&2)?cfg::Step:cfg::Ramp) : mode;
@@ -139,11 +140,12 @@ void acquire() {
     acknowledged=0;
     d.id=get_rand_32()|1u;
     d.mode=mode==cfg::AutoFF ? (0x80000000u | sessionTag | (trial<<4) | unsigned(shape)) : unsigned(mode);
-    d.stride=cfg::stride;
+    const unsigned ticks=bench?120000:cfg::ticks;
+    d.stride=bench?20:cfg::stride;
     timing.~Timing();
     new (&timing) ml::Timing{};
     runStartUs=0;
-    if (!planReady || planGeneration!=configGeneration) { d.fault=ml::Invalid; return; }
+    if (!planReady || planGeneration!=settingsBank.generation()) { d.fault=ml::Invalid; return; }
     uint32_t a=0,b=0,x=0,y=0;
     if (!board::counts(a,b)) { d.fault=ml::CounterError; return; }
 
@@ -160,7 +162,7 @@ void acquire() {
     watchdog_enable(50,false);
     uint64_t prev=time_us_64(),start=prev+1000,due=start;
     runStartUs=start;
-    for (unsigned i=0;i<cfg::ticks;++i,due+=1000) {
+    for (unsigned i=0;i<ticks;++i,due+=1000) {
         busy_wait_until(from_us_since_boot(due));
         uint64_t now=time_us_64();
         uint32_t late=now-due, period=now-prev;
@@ -183,6 +185,7 @@ void acquire() {
         if (!passive && (late>=1000 || !ml::positive(dt,.003f))) {
             ++d.miss; d.fault=ml::Deadline; break;
         }
+        const uint32_t oldX=x,oldY=y;
         float ageL,ageR;
         if (!board::sample(0,x,ageL) || !board::sample(1,y,ageR)) { d.fault=ml::CounterError; break; }
         row.l=ml::countDelta(x,a); row.r=ml::countDelta(y,b);
@@ -219,7 +222,12 @@ void acquire() {
         ml::Output o;
         float elapsed=t-.25f;
         if (machine.state==ml::Stage::Stopping) {
-            if (ramp.step(row.us,o)) {d.fault=ml::Aborted;break;}
+            if (ramp.step(row.us,o)) {
+                bool quiet=x==oldX && y==oldY && !stale && std::fabs(s.rate)<=3 &&
+                           std::fabs(s.vl)<=10 && std::fabs(s.vr)<=10;
+                d.fault=ramp.stopped(row.us,period,quiet);
+                if (d.fault) break;
+            }
             o.phase=6; o.transition=4;
         } else if (elapsed>=0 && !passive && !done) {
             if (program) {
@@ -259,16 +267,13 @@ void acquire() {
             event=uint8_t(runner.line.event);
             eventLag=0;
         }
-        const bool record=i%cfg::stride==0;
+        const bool record=i%d.stride==0;
         if (record) {
             row.transitionFlags=transition | (event<<4);
             lineDetails(row,runner.line,eventLag);
             event=transition=eventLag=0;
         } else if (event) ++eventLag;
         uint32_t cost=time_us_64()-now;
-        if (cost>d.maxExec) d.maxExec=cost;
-        if (late>d.maxLate) d.maxLate=late;
-        timing.add(cost,period);
         row.exec=cost>65535?65535:cost; row.late=late>65535?65535:late;
         if (record) {
 #ifdef MOTION_SINGLE_CORE
@@ -277,7 +282,13 @@ void acquire() {
             if (!logQueue.push(row)) {d.fault=ml::LogOverflow;break;}
 #endif
         }
-        if (time_us_64()>=due+1000) {
+        // The per-row field ends before enqueue. Aggregate timing includes it.
+        const uint64_t end=time_us_64();
+        cost=end-now;
+        if (cost>d.maxExec) d.maxExec=cost;
+        if (late>d.maxLate) d.maxLate=late;
+        timing.add(cost,period);
+        if (end>=due+1000) {
             ++d.miss;
             if (!passive) { d.fault=ml::Deadline; break; }
             due=time_us_64();
@@ -287,7 +298,7 @@ void acquire() {
     }
     board::stop();
     watchdog_disable();
-    if (machine.state==ml::Stage::Stopping && !d.fault) d.fault=ml::Aborted;
+    if (machine.state==ml::Stage::Stopping && !d.fault) d.fault=ml::UnsafeStop;
     if (program && !done && !d.fault) d.fault=ml::Timeout;
     if (program && d.fault) runner.fail(plan,ml::Fault(d.fault));
 }
@@ -296,6 +307,7 @@ void acquire() {
 void report(ml::Fault code) {
     board::stop();
     machine.latch(code);
+    board::show(0x001000);
     runReady=false;
     diagnostics.stage=uint32_t(machine.state);
     diagnostics.fault=machine.cause;
@@ -337,7 +349,7 @@ ml::Fault calibrateGyro() {
         diagnostics.retries=window.retries;
         if (accepted) {
             diagnostics.bias=bias=window.mean;
-            diagnostics.variance=window.variance;
+            diagnostics.variance=window.variance();
             diagnostics.drift=window.drift;
             ++diagnostics.version;
             return ml::Good;
@@ -382,7 +394,7 @@ void measureLine(bool black) {
 }
 
 bool prepare() {
-    ++configGeneration;
+    planReady=false;
     if (!stoppedJob(Job::Prepare)) { report(ml::CoreTimeout); return false; }
     if (!planReady) { report(ml::ConfigError); return false; }
     return true;
@@ -404,6 +416,7 @@ bool calibrate() {
         (cfg::wireless && inhibitStart()) || !machine.enter(ml::Stage::Calibrating)) return false;
     runReady=false;
     board::stop();
+    board::show(0x000010);
     uint32_t start=millis();
     auto result=calibrateGyro();
     diagnostics.calibrationMs=millis()-start;
@@ -427,6 +440,7 @@ bool calibrate() {
 void setup() {
     board::outputs();
     gpio_set_irq_enabled_with_callback(cfg::stopPin,GPIO_IRQ_EDGE_FALL,true,stopInterrupt);
+    board::initPixels();
     Serial.begin(115200);
     machine.enter(ml::Stage::SelfTest);
     sessionTag=get_rand_32()&0x7fffff00u;
@@ -441,6 +455,13 @@ void setup() {
 void loop() {
     if (machine.cause==ml::CoreTimeout && job.load(std::memory_order_acquire)!=Job::Idle) return;
     if (machine.state==ml::Stage::Ready && emergencyActive()) report(ml::EmergencyStop);
+    static uint32_t indicated=0;
+    if (millis()-indicated>=50) {
+        indicated=millis();
+        const auto code=uint32_t(machine.cause);
+        bool flash=indicated%(1000+300*code)<300*code && indicated%(1000+300*code)%300<150;
+        board::show(code?(flash?0x001000:0):(cfg::wireless && inhibitStart()?0x061000:0x100000));
+    }
     if (cfg::wireless) {
         snapshot();
         configChanged=false;
@@ -455,6 +476,12 @@ void loop() {
         int command=Serial.read();
         if (command=='c') {calibrate();return;}
         if (command=='w' || command=='b') {measureLine(command=='b');return;}
+        if (command=='t' && cfg::mode==cfg::Passive && runReady && !inhibitStart()) {
+            bench=true;
+            button.reset(millis());
+            Serial.println("Passive 120 s capture armed. Release and press GP20.");
+            return;
+        }
         if (command=='?') Serial.printf("stage=%u fault=%u ready_ms=%lu cal_ms=%lu bias=%.4f\n",
             unsigned(machine.state),unsigned(machine.cause),(unsigned long)diagnostics.readyMs,
             (unsigned long)diagnostics.calibrationMs,bias);
@@ -464,6 +491,7 @@ void loop() {
     if (!button.read(millis(),enabled,!gpio_get(cfg::startPin))) return;
     if (!machine.enter(ml::Stage::Running)) return;
     runReady=false;
+    board::show(0x080008);
     dataLog.count=0;
     logQueue.dropped=0;
     linkio::proved=false;
@@ -475,6 +503,8 @@ void loop() {
 #endif
     acquire();
     board::stop();
+    bench=false;
+    lastSnapshotMs=millis();
     if (machine.state==ml::Stage::Running) machine.enter(ml::Stage::Stopping);
     if (!stoppedJob(Job::Drain)) return report(ml::CoreTimeout);
     diagnostics.drops=logQueue.dropped;

@@ -3,6 +3,24 @@
 #include <cstdint>
 
 namespace ml {
+// Publication is permitted only in the stopped service phase. The control
+// core pins one generation for the full run, so a slot is never reused
+// while a reader can still hold its reference.
+template<class T>
+class StoppedSettings {
+    T slots[2];
+    std::atomic<uint32_t> published{0};
+public:
+    explicit StoppedSettings(const T& initial):slots{initial,initial} {}
+    uint32_t generation() const {return published.load(std::memory_order_acquire);}
+    const T& read() const {return slots[generation()&1];}
+    void publish(const T& value) {
+        uint32_t next=generation()+1;
+        slots[next&1]=value;
+        published.store(next,std::memory_order_release);
+    }
+};
+
 // One writer per index. The consumer must finish copying before it releases a
 // slot. Unsigned distance remains correct through wrap for power-of-two N.
 template<class T, uint32_t N>

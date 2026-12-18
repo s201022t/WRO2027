@@ -61,10 +61,16 @@ struct SoftStop {
         uint32_t elapsed=now-start;
         output=Output{};
         if (elapsed>=durationUs) return true;
-        float factor=(1-float(elapsed)/durationUs)*.001f;
-        output.l=left*factor;
-        output.r=right*factor;
+        float factor=1-float(elapsed)/durationUs;
+        output.l=(left/1000.f)*factor;
+        output.r=(right/1000.f)*factor;
         return false;
+    }
+    uint32_t stillUs=0;
+    Fault stopped(uint32_t now,uint32_t dt,bool quiet) {
+        stillUs=quiet?stillUs+dt:0;
+        if (stillUs>=30000) return Aborted;
+        return now-start>=1000000 ? UnsafeStop : Good;
     }
 };
 

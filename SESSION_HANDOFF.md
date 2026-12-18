@@ -1,5 +1,55 @@
 # セッション引継ぎ
 
-作業ブランチ codex/integrated-development。HEAD 6c5e183（main と origin/main のローカル参照に一致）。開始時に作業差分なし。統合指示書全272行を確認し、収録資料と4原本の一致を確認。着手時の照合結果は REVIEW_STATUS.md。
+2026-12-18 更新。作業場所はこのチェックアウトのルート。次回は [AGENTS.md](AGENTS.md)、[統合指示書](WRO2027_MASTER_DEVELOPMENT.txt) 全文、[レビュー台帳](REVIEW_STATUS.md)、実測結果を確認し、下記の Git 差分を保護する。
 
-実機記録なし。モーター12V/24V表記の矛盾、符号付きmm/count、実効トレッド、IMU、ボタン、電源、サーボ、ライン前方距離と高さ・極性は要確認。出力禁止を維持。次は起動・安全と計測から着手する。初期状態では py ランチャーにアクセスできず、ローカルPython 3.12で構築予定。再現は git status -sb、git diff、git log -5 --oneline と README を参照。
+## 再開点
+
+- 現在のブランチは `codex/firmware-verification`。HEAD は `23b80b0aaa21979a4023d5f4e68ca88b39dcee59`（PR #1 のマージ、再開時のローカル main・origin/main と一致）。今回の追加修正は作業ツリーにあり未コミット。ステージ、push、機体転送はしていない。
+- 元の基点は 6c5e183。統合指示書の当初の全272行と収録4原本を照合して AGENTS、台帳、引継ぎを先に作成。最初の実装は codex/integrated-development の 7850315 に含まれ、上記マージに反映済み。初回分も調査する場合は `git diff 6c5e183 HEAD` を参照。旧資料の実装状況はその時点の記録として保持した。
+- 追加分は起動時の基板・設定検査、停止確認、LED、白黒校正、設定世代切替、実ビルド修正、PC の走行別解析・採用報告再照合、比較中の許容値違反による即時復元、履歴再開、テスト、運用手順。受入残件は台帳の各行を参照。
+- 実機記録、実測ゲイン、採用済みモデルなし。自動テストはホスト C++、合成ログ、通信モック。実機試験、書込、実鍵の生成・登録、実 BLE、OTA、競技運用、別 PC とリモート CI は未検証。**Passive、enable=false、powerVerified=false、servoPowerVerified=false、mmL/mmR=0 を維持。**
+
+## 再現コマンド
+
+既設の .venv は Python 3.12.14、PlatformIO 6.2.0。初回環境構築は [README](README.md) を参照。Windows で py が使えない場合は Python 3.12 の実行ファイルを直接指定する。生成物、キャッシュ、鍵、原本は Git に追加しない。
+
+```powershell
+git status -sb
+git log -5 --oneline
+git diff
+git diff --cached
+git ls-files --others --exclude-standard
+. ./Tools/env.ps1
+$env:OPENBLAS_NUM_THREADS='1'
+$env:QT_QPA_PLATFORM='offscreen'
+python -m pytest -q --tb=short Tests
+pio run -d Robot -e motion2350 -j 2
+pio run -d Robot -e single -j 2
+pio run -d Bridge -e xiao -j 2
+python -m App.session --help
+git diff --check
+```
+
+全63件合格（17.73秒）。模擬26走の原本からの全指標再計算と報告値の不一致検出も確認。ビルドは3構成成功。Robot は未登録鍵の Passive、Bridge は xiao。ローカルの .cache 内に host.log、motion2350.log、single.log、xiao.log がある。ビルド ID は Robot/identity.py によるソース・フラグ由来の値。ファームウェアの真正性や性能の証拠には使わない。
+
+|環境|静的 RAM 使用 B|Flash 使用 B|生成物またはビルド ID|
+|---|---:|---:|---|
+|Robot motion2350|358696 / 524288|83168 / 1044480|10e6946f760f80b2|
+|Robot single|358696 / 524288|82656 / 1044480|355e0c136dce8cd5|
+|Bridge xiao|16196 / 237568|121152 / 811008|Bridge/.pio/build/xiao/firmware.hex|
+
+Track と Program は行サイズ・容量が異なる。実設定で再ビルドし、ヒープと両コアのスタック高水位を含めて検証する。12万行のキュー試験はホストの順序確認のみ。120秒実時間試験、校正1秒、1 ms 制御と P99.9 は未測定。
+
+## 失敗と修正
+
+- Robot の初回コンパイルで board 名の競合、variance() の呼出し漏れ、PIO 命令の縮小変換を修正。第三者ライブラリ Crypto 0.4.0 の RNG.cpp にハードウェア乱数源未検出の警告が残る。機体の nonce は SDK の get_rand_32() を使用。実機の乱数特性は未確認。
+- Windows の py 起動不可、依存取得制限、コンパイラ異常終了、並列実行時の資源エラーはローカル Python と許可された実行環境、並列数2で再試験。ファイル置換の一時的な WinError 5 は records.py の有限回再試行で対処。
+- vision 保存前後の tuple と配列の差は JSON 形式にそろえた。shift 試験で角度積算に約 3.54×10⁻¹⁷ rad の丸めが残った。指令角の正負対称は厳密に確認し、積算のみ 10⁻¹⁴ rad 未満で比較。位置許容差 0.01 mm は維持。修正後の試験失敗なし。
+
+## 次の具体作業
+
+1. [台帳](REVIEW_STATUS.md) の P0-03 から確認。購入モーターの12 V / 24 V 矛盾、電源・遮断手段、エンコーダ信号、IMU 型番と向き、GP29 と VIN SENSE、MAKER-REFLECT 4個の高さ・給電・前方距離、重量、サーボ電源が未確定。タイヤ62 mm、トレッド170 mm、前方70 mm、422.4 count/rev は実測値に置き換えるまで仮説。
+2. 駆動電源を切った状態で Passive を使い、押下中起動、連打、GP21、IMU 未接続、動揺、USB の `?` と `c`、白黒 `w` → `b`、手回しの符号と分解能を確認。数値と日時、機体、基板版、設定、電源、測定条件、証拠への参照を台帳に追記する。
+3. 同じ配線で single と motion2350 に `t` を送り、各回 GP20 で120秒の受動比較。期限超過・欠落0、P99.9 ≤ 500 µs、最大 < 1000 µs が目標。ADC 逐次と DMA、速度推定器、ログ負荷を比較する。通過後も実負荷試験は別途必要。
+4. [README の手順](README.md) で鍵登録後の受信・再送、再接続、停止中の読戻し、復旧を確認。未受信の RAM ログは機体電源断で失われ得る。停止を最優先。HALTED 後は点検と保存済み設定確認まで試走しない。
+5. 実測と承認後にのみ、低出力の段階試験、AutoFF 8走、固定条件の基準・候補・独立比較へ進む。試験ごとに初期位置と物理開始を人が確認。実測から制動遅延、保持、ターン、交差点停止、区間別時間を比較。別日・別負荷で再検証する。並列アームと残差・ILC の実機適用は条件待ち。
