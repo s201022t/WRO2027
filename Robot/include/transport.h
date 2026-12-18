@@ -9,6 +9,7 @@
 #include "settings.h"
 #include "protocol.h"
 #include "log_format.h"
+#include "pipeline.h"
 
 #if __has_include("device_key.h")
 #include "device_key.h"
@@ -24,7 +25,7 @@ using Run=ml::Log<Row,rowCapacity>;
 static ml::Diagnostics diagnostics{};
 static Run dataLog;
 static uint32_t acknowledged=0;
-static ml::Settings activeSettings=cfg::c;
+static ml::StoppedSettings<ml::Settings> settingsBank(cfg::c);
 static cfg::Mode selectedMode=cfg::mode;
 static float selectedDistance=cfg::distance,selectedTurn=cfg::turn,selectedDuration=cfg::duration;
 static uint64_t runStartUs=0;
@@ -61,14 +62,19 @@ static bool proved=false;
 inline uint32_t origin() {
     return crc(reinterpret_cast<const uint8_t*>(identity),sizeof(identity));
 }
-inline bool readSlot(const char* name, Slot& x) {
+inline bool readSlot(const char* name, Slot& x, bool* foreign=nullptr) {
     File f=LittleFS.open(name,"r");
-    return f && f.size()==sizeof x && f.read(reinterpret_cast<uint8_t*>(&x),sizeof x)==sizeof x &&
-        x.generation && x.origin==origin() && allowed(x.c) &&
-        crc(reinterpret_cast<uint8_t*>(&x),offsetof(Slot,checksum))==x.checksum;
+    if (!f || f.size()!=sizeof x || f.read(reinterpret_cast<uint8_t*>(&x),sizeof x)!=sizeof x ||
+        !x.generation || crc(reinterpret_cast<uint8_t*>(&x),offsetof(Slot,checksum))!=x.checksum)
+        return false;
+    if (x.origin!=origin()) {
+        if (foreign) *foreign=true;
+        return false;
+    }
+    return allowed(x.c);
 }
 inline bool persist() {
-    Slot x{latest.generation+1,origin(),activeSettings,0},check{};
+    Slot x{latest.generation+1,origin(),settingsBank.read(),0},check{};
     if (!x.generation) return false;
     x.checksum=crc(reinterpret_cast<uint8_t*>(&x),offsetof(Slot,checksum));
     const char* name=x.generation%2?"/cfg1":"/cfg0";
@@ -139,6 +145,7 @@ inline bool authorize(Packet& q, size_t& n) {
 }
 
 inline Error dispatch(Packet& q, uint8_t* out, size_t& len) {
+    const auto& activeSettings=settingsBank.read();
     const auto op=q.op();
     const auto arg=q.arg();
     size_t n=q.size();
@@ -219,7 +226,7 @@ inline Error dispatch(Packet& q, uint8_t* out, size_t& len) {
         else if (prior.generation) s=prior.c;
     } else if (op!=Defaults || n) return Invalid;
     if (!allowed(s)) return Invalid;
-    activeSettings=s;
+    settingsBank.publish(s);
     proved=false;
     return Ok;
 }
@@ -238,10 +245,10 @@ inline void beginTransport() {
     using namespace linkio;
     pico_unique_board_id_t id;
     pico_get_unique_board_id(&id);
-    memcpy(board,id.id,8);randomize();
+    memcpy(linkio::board,id.id,8);randomize();
     put32(boot,get_rand_32());put32(boot+4,get_rand_32());
     uint8_t any=0,all=255;
-    for (auto b:board) {any|=b;all&=b;}
+    for (auto b:linkio::board) {any|=b;all&=b;}
     if (!any || all==255) failed=true;
     Serial2.setTX(4);Serial2.setRX(5);Serial2.setFIFOSize(1024);Serial2.begin(MOTION_BAUD);
     // Do not format existing filesystems on mount failures.
@@ -255,17 +262,21 @@ inline void beginTransport() {
         for (auto a=first;blank && a<end;++a) blank=(*reinterpret_cast<const uint8_t*>(a)==255);
         if (blank) mounted=LittleFS.format() && LittleFS.begin();
     }
-    if (cfg::mode==cfg::Track && (!mounted || !keyed)) failed=true;
+    if (cfg::mode!=cfg::Passive && !keyed) failed=true;
+    if (cfg::mode==cfg::Track && !mounted) failed=true;
     if (mounted && keyed && cfg::mode==cfg::Track) {
-        bool hasStored=false;
+        bool corrupt=false;
         for (auto name:{"/cfg0","/cfg1"}) {
-            hasStored|=LittleFS.exists(name);
+            if (!LittleFS.exists(name)) continue;
             Slot s{};
-            if (!readSlot(name,s)) continue;
+            bool foreign=false;
+            // A verified slot for a different firmware is never imported.
+            // After OTA the new build's locally approved baseline applies.
+            if (!readSlot(name,s,&foreign)) {corrupt|=!foreign;continue;}
             if (s.generation>latest.generation) {prior=latest;latest=s;} else prior=s;
         }
-        if (latest.generation) activeSettings=latest.c;
-        else if (hasStored) failed=true;
+        if (latest.generation) settingsBank.publish(latest.c);
+        else if (corrupt) failed=true;
     }
 }
 inline void serve() {

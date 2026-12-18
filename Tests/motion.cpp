@@ -212,7 +212,11 @@ void joins() {
         assert(shift.shift(400,sign*120,80) && shift.prepare(c,sensors,false));
         Endpoint end;
         checkGroup(shift,end);
-        assert(std::fabs(end.x-400)<.01 && std::fabs(end.y-sign*120)<.01 && end.angle==0);
+        // Opposite commands are exact. Radian accumulation can round once
+        // instead of twice on targets that fuse the multiply and add.
+        assert(shift.ops[0].path.degrees==-shift.ops[1].path.degrees);
+        assert(std::fabs(end.x-400)<.01 && std::fabs(end.y-sign*120)<.01 &&
+               std::fabs(end.angle)<1e-14);
         // Reference time only. Do not infer physical completion time.
         Trajectory baseline{};
         baseline.degrees=shift.ops[0].path.degrees;

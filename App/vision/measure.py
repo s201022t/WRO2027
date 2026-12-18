@@ -179,7 +179,10 @@ class Recorder:
             result["valid"] = True
         except (ValueError, TypeError, KeyError, IndexError, OSError) as error:
             result["reason"] = str(error)
-        _atomic(path, lambda f: json.dump(result, f, indent=2, ensure_ascii=False, allow_nan=False))
-        self.latest = result
-        return result
+        # Return the same JSON types on first capture and on replay, including
+        # tuple-valued calibration fields such as the camera resolution.
+        payload = json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False)
+        _atomic(path, lambda f: f.write(payload))
+        self.latest = json.loads(payload)
+        return self.latest
 

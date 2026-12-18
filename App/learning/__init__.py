@@ -169,8 +169,9 @@ def _track_metrics(meta, data, record, metrics):
             metrics["camera_error"] = str(error)
     record["measurement"] = metrics[record["context"]["scope"]]
     record["ok"] = record["measurement"]["ok"]
-    if "limits" in tune:
-        record["ok"] &= passes(metrics["internal"], tolerances(tune["limits"]))
+    if "limits" in tune or "assessment_limits" in meta:
+        limits = tune["limits"] if "limits" in tune else meta["assessment_limits"]
+        record["ok"] &= passes(metrics["internal"], tolerances(limits))
     if not record["ok"]:
         record["failure"] = "performance"
 
