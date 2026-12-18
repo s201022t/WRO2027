@@ -5,7 +5,7 @@
 
 namespace wire {
 enum Op : uint8_t { Info=1, Block, Ack, Read, Set, Save, Undo, Defaults, Plan,
-                    OtaStart, OtaData, OtaEnd, OtaAbort, Snapshot };
+                    OtaStart, OtaData, OtaEnd, OtaAbort, Snapshot, Diagnostics };
 enum Error : uint32_t { Ok, Invalid, Locked, Stale, Storage, Denied, Corrupt };
 constexpr size_t limit = 512;
 constexpr size_t prefix = 14;

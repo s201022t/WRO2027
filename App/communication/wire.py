@@ -1,7 +1,8 @@
-"""MOTION protocol v1. All fields, including CRC32, are little endian."""
+"""MOTION v1 framing, v1/v2 status. All fields including CRC32 are little endian."""
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from enum import IntEnum
+from enum import IntEnum, IntFlag
 import math
 from pathlib import Path
 import secrets
@@ -15,6 +16,10 @@ TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
 MAGIC = b"\xac\x5a\x01"
 HEADER = struct.Struct("<3sBIIH")
 INFO = struct.Struct("<8I3fQ16s16s8s")
+INFO_V2 = struct.Struct(INFO.format + "8s4I")
+DIAGNOSTICS = struct.Struct("<6I3f2I")
+DIAGNOSTIC_FIELDS = ("stage fault ready_ms calibration_ms calibration_retries calibration_version "
+                     "bias_dps variance_dps2 drift_dps log_drops p999_us").split()
 PARAMS = ("mmL mmR track ksL kvL kaL kpL kiL ksR kvR kaR kpR kiR "
           "posGain yawGain rateGain cap mmTol degTol speedTol rateTol").split()
 PARAM_FORMAT = struct.Struct("<21f")
@@ -22,7 +27,19 @@ MODES = ["Passive", "Ramp", "Step", "Track", "AutoFF", "Program"]
 
 
 class Op(IntEnum):
+    # START, DATA, END, ABORT are firmware staging operations only.
     INFO, BLOCK, ACK, READ, SET, SAVE, UNDO, DEFAULTS, PLAN, START, DATA, END, ABORT, SNAPSHOT = range(1, 15)
+    DIAGNOSTICS = 15
+
+
+class Flag(IntFlag):
+    READY = 1
+    MOUNTED = 2
+    KEYED = 4
+    UPDATING = 8
+    PROVED = 16
+    FAILED = 32
+    ENABLED = 64
 
 
 @dataclass(frozen=True)
@@ -42,6 +59,11 @@ class Status:
     build: bytes
     challenge: bytes
     board: bytes
+    boot: bytes = b""
+    generation: int = 0
+    stored_crc: int = 0
+    log_crc: int = 0
+    acknowledged: int = 0
 
     @property
     def firmware(self):
@@ -49,7 +71,11 @@ class Status:
 
     @property
     def keyed(self):
-        return bool(self.flags & 4)
+        return bool(self.flags & Flag.KEYED)
+
+    @property
+    def ready(self):
+        return bool(self.flags & Flag.READY) and not self.flags & (Flag.UPDATING | Flag.FAILED)
 
 
 class Rejected(ValueError):
@@ -94,6 +120,8 @@ class Parser:
 
 
 def pack_settings(values):
+    if set(values) != set(PARAMS):
+        raise ValueError("全21係数が必要です")
     numbers = [float(values[k]) for k in PARAMS]
     if not all(math.isfinite(x) for x in numbers):
         raise ValueError("係数が有限値ではありません")
@@ -119,28 +147,56 @@ class Link:
         self.queue = asyncio.Queue(1024)
         self.chunk = 20
         self.retries = 0
+        self.overflows = 0
+        self.lock = asyncio.Lock()
+        self.response = False
 
     async def connect(self):
         def notify(_, data):
-            if not self.queue.full():
+            try:
                 self.queue.put_nowait(bytes(data))
+            except asyncio.QueueFull:
+                self.overflows += 1
         await self.client.start_notify(TX, notify)
         ch = self.client.services.get_characteristic(RX)
-        self.chunk = max(20, min(244, ch.max_write_without_response_size))
+        if ch is None:
+            raise ConnectionError("UART RX がありません")
+        self.response = "write" in ch.properties
+        if not self.response:
+            self.chunk = max(20, min(244, ch.max_write_without_response_size))
+
+    def _check(self):
+        if self.overflows:
+            raise ConnectionError(f"通知欠落 {self.overflows} 件。再接続が必要です")
+        if not self.client.is_connected:
+            raise ConnectionError("BLE 切断")
 
     async def call(self, op, arg=0, body=b"", *, timeout=2.5):
+        async with self.lock:
+            return await self._call(op, arg, body, timeout=timeout)
+
+    async def _call(self, op, arg=0, body=b"", *, timeout):
+        # Retries must be byte-identical, including seq and signature. The
+        # device caches the last response before returning it to the bridge.
         self.seq = (self.seq + 1) & 0xffffffff
         frame = packet(op, self.seq, arg, body)
         for attempt in range(4):
+            self._check()
             parser = Parser()
             while not self.queue.empty():
                 self.queue.get_nowait()
-            for i in range(0, len(frame), self.chunk):
-                await self.client.write_gatt_char(RX, frame[i:i+self.chunk], response=False)
             try:
                 async with asyncio.timeout(timeout):
+                    for i in range(0, len(frame), self.chunk):
+                        part = frame[i:i+self.chunk]
+                        await self.client.write_gatt_char(RX, part, response=self.response)
+                        if not self.response:
+                            await asyncio.sleep(len(part)*10/115200)
+                        self._check()
                     while True:
-                        for code, seq, err, answer in parser.feed(await self.queue.get()):
+                        data = await self.queue.get()
+                        self._check()
+                        for code, seq, err, answer in parser.feed(data):
                             if code != (op | 128) or seq != self.seq:
                                 continue
                             if err:
@@ -151,27 +207,52 @@ class Link:
             except Rejected:
                 raise
             except (ValueError, TimeoutError):
-                self.retries += 1
-                await asyncio.sleep(0.55)
+                if attempt < 3:
+                    self.retries += 1
+                    await asyncio.sleep(0.55)  # MCU discards partial frames after 500 ms.
         raise TimeoutError(f"{op.name} 応答なし")
 
     async def info(self):
-        s = Status(*INFO.unpack(await self.call(Op.INFO, timeout=9)))
-        if s.protocol != 1 or s.total > 384032 or s.mode >= len(MODES) or s.selected >= len(MODES):
+        async with self.lock:
+            return await self._info()
+
+    async def _info(self):
+        payload = await self._call(Op.INFO, timeout=9)
+        fmt = {INFO.size: INFO, INFO_V2.size: INFO_V2}.get(len(payload))
+        if fmt is None:
+            raise ValueError("INFO 長不一致")
+        s = Status(*fmt.unpack(payload))
+        if (s.protocol != (2 if fmt is INFO_V2 else 1)
+                or s.total > (448032 if s.protocol == 2 else 384032)
+                or bool(s.uid) != bool(s.total) or (s.uid and s.total < 32)
+                or s.mode >= len(MODES) or s.selected >= len(MODES)
+                or not all(map(math.isfinite, (s.angle, s.distance, s.duration)))):
             raise ValueError("非対応の版またはサイズ")
         return s
 
     async def settings(self):
-        return dict(zip(PARAMS, PARAM_FORMAT.unpack(await self.call(Op.READ))))
+        raw = await self.call(Op.READ)
+        if len(raw) != PARAM_FORMAT.size:
+            raise ValueError("READ 長不一致")
+        values = dict(zip(PARAMS, PARAM_FORMAT.unpack(raw)))
+        pack_settings(values)
+        return values
+
+    async def diagnostics(self):
+        raw = await self.call(Op.DIAGNOSTICS)
+        if len(raw) != DIAGNOSTICS.size:
+            raise ValueError("DIAGNOSTICS 長不一致")
+        return dict(zip(DIAGNOSTIC_FIELDS, DIAGNOSTICS.unpack(raw)))
 
     async def signed(self, op, arg=0, body=b"", *, status=None):
-        s = status or await self.info()
-        if not s.keyed:
-            if op != Op.ACK:
-                raise Rejected("公開鍵未登録。USB から登録してください")
-        else:
-            body = seal(private_key(), s, op, arg, body)
-        return await self.call(op, arg, body, timeout=12 if op == Op.END else 4)
+        async with self.lock:
+            s = status or await self._info()
+            if not s.keyed:
+                if op != Op.ACK:
+                    raise Rejected("公開鍵未登録。USB から登録してください")
+            else:
+                body = seal(private_key(), s, op, arg, body)
+            return await self._call(op, arg, body, timeout=12 if op == Op.END else 4)
 
 
 async def discover(address=""):
@@ -185,3 +266,16 @@ async def discover(address=""):
     if len(candidates) != 1:
         raise ConnectionError("複数台を検出。設定で BLE アドレスを指定してください")
     return candidates[0]
+
+
+@asynccontextmanager
+async def connect(address=""):
+    from bleak import BleakClient
+    from bleak.exc import BleakError
+    try:
+        async with BleakClient(await discover(address), timeout=12) as client:
+            link = Link(client)
+            await link.connect()
+            yield link
+    except BleakError as exc:
+        raise ConnectionError(str(exc)) from exc

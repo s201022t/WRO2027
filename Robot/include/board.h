@@ -2,6 +2,7 @@
 #include <Arduino.h>
 #include <hardware/adc.h>
 #include <hardware/clocks.h>
+#include <hardware/dma.h>
 #include <hardware/i2c.h>
 #include <hardware/pwm.h>
 #include <hardware/watchdog.h>
@@ -46,7 +47,7 @@ inline void outputs() {
         for (unsigned pin:servoPins) gpio_set_function(pin,GPIO_FUNC_PWM);
     }
     stop();
-    pinMode(20,INPUT_PULLUP); pinMode(21,INPUT_PULLUP);
+    pinMode(cfg::startPin,INPUT_PULLUP); pinMode(cfg::stopPin,INPUT_PULLUP);
     adc_init();
     for (unsigned pin=26;pin<=29;++pin) adc_gpio_init(pin);
 }
@@ -56,8 +57,49 @@ inline void write(int left, int right, const ml::Output& o) {
         for (unsigned i=0;i<4;++i)
             pwm_set_gpio_level(servoPins[i],o.servoChannel==i+1?o.pulseUs:0);
 }
-inline void reflect(uint16_t* samples) {
-    for (unsigned i=0;i<4;++i) { adc_select_input(3-i); samples[i]=adc_read(); }
+// One ADC conversion every 32 us. DMA alternates between two complete
+// four-channel scans. A torn read or a lost channel invalidates the scan.
+constexpr uint32_t conversions=0x0ffffff8u;
+alignas(16) inline volatile uint16_t scans[8];
+inline int adcChannel=-1;
+inline uint32_t previousScan=0;
+inline bool beginAdc() {
+    if (!cfg::adcDma) return true;
+    adcChannel=dma_claim_unused_channel(false);
+    if (adcChannel<0) return false;
+    adc_select_input(0);
+    adc_set_round_robin(0x0f);
+    adc_fifo_setup(true,true,1,true,false);
+    adc_set_clkdiv(float(clock_get_hz(clk_adc))*32.e-6f-1);
+    auto c=dma_channel_get_default_config(adcChannel);
+    channel_config_set_transfer_data_size(&c,DMA_SIZE_16);
+    channel_config_set_read_increment(&c,false);
+    channel_config_set_write_increment(&c,true);
+    channel_config_set_ring(&c,true,4);
+    channel_config_set_dreq(&c,DREQ_ADC);
+    dma_channel_configure(adcChannel,&c,scans,&adc_hw->fifo,conversions,true);
+    adc_run(true);
+    return true;
+}
+inline bool reflect(uint16_t* samples) {
+    if (!cfg::adcDma) {
+        for (unsigned i=0;i<4;++i) { adc_select_input(3-i); samples[i]=adc_read(); }
+        return true;
+    }
+    auto dma=dma_channel_hw_addr(adcChannel);
+    for (unsigned attempt=0;attempt<2;++attempt) {
+        uint32_t before=dma->transfer_count;
+        uint32_t scan=(conversions-before)&~3u;
+        if (!before || scan==previousScan || !scan || (adc_hw->fcs&ADC_FCS_OVER_BITS)) return false;
+        __dmb();
+        for (unsigned i=0;i<4;++i) samples[i]=scans[(scan-1-i)&7];
+        __dmb();
+        if (conversions-dma->transfer_count>=scan+4) continue;
+        previousScan=scan;
+        for (unsigned i=0;i<4;++i) if (samples[i]>4095) return false;
+        return true;
+    }
+    return false;
 }
 // PIO1 optional transition age. X holds prior AB, Y current AB and OSR
 // negative unchanged loop count. Each unchanged pass costs 11 SM clocks.
@@ -139,10 +181,10 @@ inline bool readZ(float& z) {
     z=raw/32.8f;
     return true;
 }
-inline bool initSensors(float& bias) {
+inline bool initSensors() {
     i2c_init(i2c0,400000);
     for (unsigned p=0;p<2;++p) { gpio_set_function(p,GPIO_FUNC_I2C); gpio_pull_up(p); }
-    if (!pio_can_add_program(pio0,&wheel_counter_program)) return false;
+    if (!beginAdc() || !pio_can_add_program(pio0,&wheel_counter_program)) return false;
     pio_add_program(pio0,&wheel_counter_program);
     if ((ages && !initAge()) || !encoder(0,18) || !encoder(1,16)) return false;
     uint8_t id;
@@ -150,18 +192,7 @@ inline bool initSensors(float& bias) {
     delay(100);
     if (!regWrite(0x1a,2) || !regWrite(0x19,0) || !regWrite(0x1b,0x10) || !regWrite(0x38,1)) return false;
     delay(100);
-    uint32_t a,b,x,y;
-    if (!counts(a,b)) return false;
-    float lo=1000, hi=-1000, sum=0;
-    for (int i=0;i<1500;++i) {
-        float z;
-        uint8_t status;
-        if (!readReg(0x3a,&status,1) || !(status&1) || !readZ(z) || !counts(x,y) || x!=a || y!=b)
-            return false;
-        sum+=z; lo=std::fmin(z,lo); hi=std::fmax(z,hi);
-        delay(2);
-    }
-    bias=sum/1500;
-    return hi-lo<5 && std::fabs(bias)<10;
+    uint8_t check[3];
+    return readReg(0x19,check,3) && check[0]==0 && check[1]==2 && check[2]==0x10;
 }
 } // namespace board

@@ -3,6 +3,71 @@
 #include "estimation.h"
 
 namespace ml {
+enum class Stage : uint8_t { Boot, SelfTest, Calibrating, Ready, Running, Stopping, Fault };
+struct Lifecycle {
+    Stage state=Stage::Boot;
+    Fault cause=Good;
+    bool enter(Stage next) {
+        bool ok=(state==Stage::Boot && next==Stage::SelfTest) ||
+            ((state==Stage::SelfTest || state==Stage::Ready) && next==Stage::Calibrating) ||
+            ((state==Stage::Calibrating || state==Stage::Stopping) && next==Stage::Ready) ||
+            (state==Stage::Ready && next==Stage::Running) ||
+            (state==Stage::Running && next==Stage::Stopping);
+        if (ok) state=next;
+        return ok;
+    }
+    void latch(Fault why) {
+        if (state!=Stage::Fault) cause=why;
+        state=Stage::Fault;
+    }
+};
+
+// Calibration units are deg/s. Only feed fresh IMU samples, never repeated registers.
+struct QuietWindow {
+    static constexpr unsigned samples=400;
+    unsigned n=0, retries=0;
+    float mean=0, m2=0, lo=0, hi=0, firstHalf=0, drift=0;
+    void restart() {
+        unsigned count=retries+1;
+        *this=QuietWindow{};
+        retries=count;
+    }
+    float variance() const { return n>1 ? m2/(n-1) : 0; }
+    bool add(float z,bool moved) {
+        if (moved || !finite(z) || std::fabs(z)>=12) {restart();return false;}
+        if (!n) hi=lo=z;
+        if (z<lo) lo=z;
+        if (z>hi) hi=z;
+        if (hi-lo>=5) {restart();return false;}
+        float delta=z-mean;
+        mean+=delta/++n;
+        m2+=delta*(z-mean);
+        if (n==samples/2) firstHalf=mean;
+        if (n<samples) return false;
+        drift=2*std::fabs(mean-firstHalf);
+        if (std::fabs(mean)<10 && variance()<=.25f && drift<=.25f) return true;
+        restart();
+        return false;
+    }
+};
+
+// A second press requests a monotone reduction of the last duty. Never
+// reverse a wheel or keep a servo energised during an operator stop.
+struct SoftStop {
+    static constexpr uint32_t durationUs=50000;
+    uint32_t start=0;
+    int left=0,right=0;
+    bool step(uint32_t now, Output& output) const {
+        uint32_t elapsed=now-start;
+        output=Output{};
+        if (elapsed>=durationUs) return true;
+        float factor=(1-float(elapsed)/durationUs)*.001f;
+        output.l=left*factor;
+        output.r=right*factor;
+        return false;
+    }
+};
+
 // Require an uninterrupted release and a fresh press after every inhibition.
 struct StartLatch {
     bool armed=false, pressing=false;

@@ -8,6 +8,7 @@
 #include <pico/unique_id.h>
 #include "settings.h"
 #include "protocol.h"
+#include "log_format.h"
 
 #if __has_include("device_key.h")
 #include "device_key.h"
@@ -17,19 +18,10 @@ constexpr uint8_t deviceKey[32]={};
 constexpr bool keyed=false;
 #endif
 
-// MotionPIO V1 little endian record layout. Never write a packet during acquire().
-struct Row {
-    uint32_t us;
-    int32_t l,r;
-    float yaw,rate,vl,vr;
-    int16_t left,right;
-    uint16_t reflect[4],exec,late,stale,imuRead;
-};
-struct Run {
-    uint32_t id,count,fault,miss,maxExec,maxLate,mode,stride;
-    Row rows[(cfg::ticks+cfg::stride-1)/cfg::stride];
-};
-static_assert(sizeof(Row)==48 && offsetof(Run,rows)==32);
+using Row=std::conditional_t<cfg::mode==cfg::Program,ml::ProgramSample,ml::Sample>;
+constexpr unsigned rowCapacity=(cfg::ticks+cfg::stride-1)/cfg::stride;
+using Run=ml::Log<Row,rowCapacity>;
+static ml::Diagnostics diagnostics{};
 static Run dataLog;
 static uint32_t acknowledged=0;
 static ml::Settings activeSettings=cfg::c;
@@ -46,17 +38,19 @@ constexpr char identity[]="WRO2350:" BUILD_STR(MOTION_BUILD);
 static_assert(sizeof(identity)==25);
 static bool mounted=false, updating=false, rebootPending=false, failed=false;
 static uint32_t lastActivity=0, imageSize=0, offset=0;
-static uint8_t digest[32], nonce[16], board[8], sample[24]{};
+static uint8_t digest[32], nonce[16], board[8], sample[24]{}, boot[8];
+static uint32_t logCrc=0;
 static File image;
-static Packet request,response;
-static uint32_t lastSeq=0,lastCRC=0;
+static Packet request,response,previous;
 static bool cached=false;
 inline void randomize() {
     for (int i=0;i<16;i+=4) put32(nonce+i,get_rand_32());
 }
 inline bool pending() {return dataLog.id!=acknowledged;}
 inline bool allowed(const ml::Settings& s) {
-    return cfg::mode==cfg::Track && ml::validSettings(s) && s.cap<=cfg::c.cap &&
+    return cfg::mode==cfg::Track && ml::validSettings(s) && s.cap==cfg::c.cap &&
+           s.mmTol==cfg::c.mmTol && s.degTol==cfg::c.degTol &&
+           s.speedTol==cfg::c.speedTol && s.rateTol==cfg::c.rateTol &&
            s.mmL==cfg::c.mmL && s.mmR==cfg::c.mmR && s.track==cfg::c.track &&
            (selectedMode!=cfg::Track || ml::validTrack(s,selectedDistance,selectedTurn,selectedDuration));
 }
@@ -152,19 +146,26 @@ inline Error dispatch(Packet& q, uint8_t* out, size_t& len) {
     if (op==Info) {
         uint32_t flags=(runReady?1:0)|(mounted?2:0)|(keyed?4:0)|(updating?8:0)|
                        (proved?16:0)|(failed?32:0)|(cfg::enable?64:0);
-        uint32_t header[]={1,cfg::mode,flags,pending()?dataLog.id:0u,
-            pending()?32u+48u*dataLog.count:0u,MOTION_BAUD,selectedMode,offset};
+        uint32_t header[]={2,cfg::mode,flags,pending()?dataLog.id:0u,
+            pending()?dataLog.bytes():0u,MOTION_BAUD,selectedMode,offset};
         float plan[]={selectedDistance,selectedTurn,selectedDuration};
         uint64_t age=pending() && runStartUs?time_us_64()-runStartUs:0;
         memcpy(out,header,32);memcpy(out+32,plan,12);memcpy(out+44,&age,8);
         memcpy(out+52,identity+8,16);memcpy(out+68,nonce,16);memcpy(out+84,board,8);
-        len=92;
+        memcpy(out+92,boot,8);
+        put32(out+100,latest.generation);
+        const auto& stored=latest.generation?latest.c:cfg::c;
+        put32(out+104,crc(reinterpret_cast<const uint8_t*>(&stored),sizeof stored));
+        put32(out+108,pending()?logCrc:0);
+        put32(out+112,acknowledged);
+        len=116;
         return Ok;
     }
+    if (op==Diagnostics) {memcpy(out,&diagnostics,sizeof diagnostics);len=sizeof diagnostics;return Ok;}
     if (op==Snapshot) {memcpy(out,sample,sizeof sample);len=sizeof sample;return Ok;}
     if (op==Read) {memcpy(out,&activeSettings,sizeof activeSettings);len=sizeof activeSettings;return Ok;}
     if (op==Block) {
-        uint32_t total=32+48*dataLog.count;
+        uint32_t total=dataLog.bytes();
         if (!pending() || n!=4 || get32(p)!=dataLog.id || arg>=total || arg%512) return Stale;
         len=total-arg>limit?limit:total-arg;
         memcpy(out,reinterpret_cast<uint8_t*>(&dataLog)+arg,len);
@@ -172,12 +173,14 @@ inline Error dispatch(Packet& q, uint8_t* out, size_t& len) {
     }
     if (op==Ack) {
         if (keyed && !authorize(q,n)) return Denied;
-        if (n || !pending() || dataLog.id!=arg) return Stale;
+        if (n || dataLog.id!=arg || !arg) return Stale;
+        if (!pending()) return Ok;
         acknowledged=arg;
         proved=dataLog.mode==cfg::Track && !dataLog.fault && !dataLog.miss && dataLog.count>0;
         return Ok;
     }
-    if (pending() || failed) return Locked;
+    if (pending() || failed || !runReady) return Locked;
+    if (!authorize(q,n)) return Denied;
     if (op==OtaData) {
         if (!updating || !n || arg!=offset || n>imageSize-offset) return Stale;
         if (image.write(p,n)!=n) {stopUpdate();return Storage;}
@@ -185,7 +188,6 @@ inline Error dispatch(Packet& q, uint8_t* out, size_t& len) {
         put32(out,offset);len=4;
         return Ok;
     }
-    if (!authorize(q,n)) return Denied;
     configChanged=true;
     lastActivity=millis();
     if (op==OtaStart && n==32) {
@@ -201,6 +203,7 @@ inline Error dispatch(Packet& q, uint8_t* out, size_t& len) {
         if (arg==cfg::Track && !ml::validTrack(activeSettings,v[0],v[1],v[2])) return Invalid;
         selectedMode=cfg::Mode(arg);
         selectedDistance=arg?v[0]:0;selectedTurn=arg?v[1]:0;selectedDuration=arg?v[2]:1;
+        proved=false;
         return Ok;
     }
     if (op==Save && !n) {
@@ -236,6 +239,10 @@ inline void beginTransport() {
     pico_unique_board_id_t id;
     pico_get_unique_board_id(&id);
     memcpy(board,id.id,8);randomize();
+    put32(boot,get_rand_32());put32(boot+4,get_rand_32());
+    uint8_t any=0,all=255;
+    for (auto b:board) {any|=b;all&=b;}
+    if (!any || all==255) failed=true;
     Serial2.setTX(4);Serial2.setRX(5);Serial2.setFIFOSize(1024);Serial2.begin(MOTION_BAUD);
     // Do not format existing filesystems on mount failures.
     LittleFS.setConfig(LittleFSConfig(false));
@@ -248,13 +255,17 @@ inline void beginTransport() {
         for (auto a=first;blank && a<end;++a) blank=(*reinterpret_cast<const uint8_t*>(a)==255);
         if (blank) mounted=LittleFS.format() && LittleFS.begin();
     }
+    if (cfg::mode==cfg::Track && (!mounted || !keyed)) failed=true;
     if (mounted && keyed && cfg::mode==cfg::Track) {
+        bool hasStored=false;
         for (auto name:{"/cfg0","/cfg1"}) {
+            hasStored|=LittleFS.exists(name);
             Slot s{};
             if (!readSlot(name,s)) continue;
             if (s.generation>latest.generation) {prior=latest;latest=s;} else prior=s;
         }
         if (latest.generation) activeSettings=latest.c;
+        else if (hasStored) failed=true;
     }
 }
 inline void serve() {
@@ -265,12 +276,15 @@ inline void serve() {
         if (millis()-lastByte>500) request.count=0;
         lastByte=millis();
         if (!request.feed(Serial2.read())) continue;
-        auto hash=wire::get32(request.body()+request.size());
-        if (!cached || request.seq()!=lastSeq || hash!=lastCRC) {
+        const size_t bytes=request.size()+wire::overhead;
+        if (!cached || previous.count!=bytes || memcmp(request.data,previous.data,bytes)) {
             uint8_t out[wire::limit];size_t n=0;
             auto code=dispatch(request,out,n);
             response.build(request.op()|128,request.seq(),code,out,n);
-            lastSeq=request.seq();lastCRC=hash;cached=true;
+            memcpy(previous.data,request.data,bytes);
+            previous.count=bytes;
+            cached=request.op()!=wire::Info && request.op()!=wire::Snapshot &&
+                   request.op()!=wire::Diagnostics;
         }
         Serial2.write(response.data,response.count);
         if (rebootPending) {Serial2.flush();delay(300);rp2040.reboot();}

@@ -98,7 +98,10 @@ def test_no_leakage_missing_or_corrupt(tmp_path):
                     "\n".join(path.read_text().splitlines()[5:]))
     assert process(base, tmp_path)["status"] == "rejected"
     assert process(write_run(tmp_path, 8, firmware=""), tmp_path)["status"] == "rejected"
-    assert process(write_run(tmp_path, 9, camera={"valid": False}), tmp_path)["status"] == "rejected"
+    no_camera = process(write_run(tmp_path, 9, camera={"valid": False}), tmp_path)
+    assert no_camera["status"] == "measured"
+    assert no_camera["metrics"]["external"] is None
+    assert no_camera["metrics"]["internal"]["slip_mm"] is None
     assert process(write_run(tmp_path, 10, target_mm=50), tmp_path)["status"] == "rejected"
     assert process(write_run(tmp_path, 11, profile="new"), tmp_path)["status"] == "measured"
 
@@ -117,6 +120,11 @@ def test_ff_and_holdout(tmp_path):
     assert model["train"] == [1, 2, 3, 4]
     assert model["holdout"] == [5, 6, 7, 8]
     assert model["fit"]["left"]["holdout"]["rmse"] < .001
+    diagnostics = model["fit"]["left"]
+    assert len(diagnostics["singular_values"]) == len(diagnostics["coefficient_jackknife95"]) == 3
+    assert set(diagnostics["window_ms"]) == {"21", "31", "41"}
+    assert len(diagnostics["lag1_by_trial"]) == 4
+    assert 0 <= diagnostics["best_training_lag_ms"] <= 10
     res = model["fit"]["left"]["residual"]
     assert "gp" in res["cv_rmse"]
     if not res["accepted"]:
