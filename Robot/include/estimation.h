@@ -6,16 +6,26 @@ inline int32_t countDelta(uint32_t now, uint32_t start) {
     uint32_t d=now-start;
     return d<=0x7fffffffU ? int32_t(d) : -1-int32_t(~d);
 }
-enum class Estimate { Window, PLL, AlphaBeta, Kalman, Edge, Substep };
+enum class Estimate { Window, PLL, AlphaBeta, Kalman, Edge, Substep, Adaptive };
 struct Window {
-    float t[9]{}, x[9]{};
+    static constexpr unsigned capacity=25;
+    float t[capacity]{};
+    int32_t n[capacity]{};
     unsigned count=0;
-    float read(float now, float pos) {
-        unsigned i=count%9;
-        t[i]=now; x[i]=pos;
+    float read(float now, int32_t ticks, float scale, bool adaptive) {
+        unsigned i=count%capacity;
+        t[i]=now; n[i]=ticks;
         if (++count<2) return 0;
-        unsigned first=count<9?0:count%9;
-        return now>t[first]?(pos-x[first])/(now-t[first]):NAN;
+        unsigned span=adaptive?4:8;
+        // Increase the observation interval when a short window would be
+        // dominated by a single pulse. Only three candidates, no linear scan.
+        for (;;) {
+            unsigned first=count<=span?0:(i+capacity-span)%capacity;
+            int32_t d=countDelta(uint32_t(ticks),uint32_t(n[first]));
+            if (!adaptive || count<=span || span==24 || d>=4 || d<=-4)
+                return now>t[first]?d*scale/(now-t[first]):NAN;
+            span=span==4?8:24;
+        }
     }
 };
 // Independent speed estimators. The PIO age path is optional. It needs an
@@ -29,9 +39,9 @@ struct Speed {
     float read(Estimate kind, float t, float dt, int32_t count, float scale, float age=-1) {
         float x=count*scale;
         if (!positive(dt,.003f) || !finite(t) || !finite(x) || scale==0) return NAN;
-        float smooth=window.read(t,x);
+        float smooth=window.read(t,count,scale,kind==Estimate::Adaptive);
         if (!init) { init=true; pos=x; oldCount=count; return 0; }
-        if (kind==Estimate::Window) return smooth;
+        if (kind==Estimate::Window || kind==Estimate::Adaptive) return smooth;
         if (kind==Estimate::Edge || kind==Estimate::Substep) {
             int32_t n=countDelta(uint32_t(count),uint32_t(oldCount));
             oldCount=count;
@@ -103,10 +113,11 @@ struct Timing {
         if (error>jitter) jitter=error;
     }
     float mean() const { return samples ? float(total)/samples : 0; }
-    uint32_t percentile(uint32_t pct) const {
-        uint32_t rank=(samples*pct+99)/100, seen=0;
+    uint32_t permille(uint32_t q) const {
+        uint32_t rank=(uint64_t(samples)*q+999)/1000, seen=0;
         for (uint32_t i=0;i<1002;++i) if ((seen+=bins[i])>=rank) return i;
         return worst;
     }
+    uint32_t percentile(uint32_t pct) const { return permille(pct*10); }
 };
 } // namespace ml

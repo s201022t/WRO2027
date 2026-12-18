@@ -1,0 +1,120 @@
+#include "safety.h"
+#include "pipeline.h"
+#include "protocol.h"
+#include "log_format.h"
+#include <cassert>
+#include <cstdio>
+#include <thread>
+
+static void safety() {
+    ml::Lifecycle m;
+    using S=ml::Stage;
+    assert(!m.enter(S::Running));
+    assert(m.enter(S::SelfTest) && m.enter(S::Calibrating) && m.enter(S::Ready));
+    assert(m.enter(S::Calibrating) && m.enter(S::Ready));
+    assert(m.enter(S::Running) && !m.enter(S::Calibrating) && !m.enter(S::Ready));
+    assert(m.enter(S::Stopping) && m.enter(S::Ready));
+    m.latch(ml::EmergencyStop);
+    m.latch(ml::Deadline);
+    assert(m.cause==ml::EmergencyStop && !m.enter(S::Ready) && !m.enter(S::Calibrating));
+
+    ml::StartLatch input;
+    input.reset(0);
+    for (uint32_t t=0;t<1000;++t) assert(!input.read(t,true,true));
+    for (uint32_t t=1000;t<1050;++t) assert(!input.read(t,true,false));
+    assert(!input.read(1050,true,true));
+    assert(!input.read(1052,true,false)); // chatter invalidates the press
+    assert(!input.read(1053,true,true));
+    assert(!input.read(1153,false,true));
+    assert(!input.read(1300,true,true));
+    assert(!input.read(1350,true,false));
+    assert(!input.read(1351,true,true) && input.read(1386,true,true));
+    assert(!input.read(1500,true,true));
+    input.reset(0xfffffff0u);
+    assert(!input.read(40,true,false) && !input.read(41,true,true) && input.read(76,true,true));
+
+    ml::SoftStop ramp{0xfffffff0u,300,-150};
+    ml::Output o;
+    float prior=1;
+    for (unsigned i=0;i<50000;i+=1000) {
+        assert(!ramp.step(ramp.start+i,o));
+        assert(o.l>=0 && o.l<prior && o.r<=0 && !o.pulseUs);
+        assert(ml::checkOutput(o,.3f)==ml::Good);
+        prior=o.l;
+    }
+    assert(ramp.step(ramp.start+50000,o) && o.l==0 && o.r==0);
+    ml::DriveGuard guard;
+    assert(guard.check(0,100,1,149999)==ml::Good && guard.check(0,100,1,1)==ml::Stalled);
+    assert(ml::countDelta(1,0xffffffff)==2 && ml::countDelta(0xffffffff,1)==-2);
+}
+
+static void calibration() {
+    ml::QuietWindow w;
+    for (unsigned i=0;i<399;++i) assert(!w.add(1,false));
+    assert(!w.add(1,true) && !w.n);
+    assert(!w.add(NAN,false) && !w.n);
+    for (unsigned i=0;i<400;++i) assert(!w.add(i<200?0:1,false));
+    assert(w.retries==3);
+    for (unsigned i=0;i<400;++i) assert(!w.add((i%2)?1:-1,false));
+    assert(w.retries==4);
+    for (unsigned i=0;i<400;++i) assert(w.add((i%2)?1.1f:.9f,false)==(i==399));
+    assert(std::fabs(w.mean-1)<1e-5f && w.variance()<.011f && w.drift<.01f);
+    ml::Timing timing;
+    for (unsigned i=0;i<999;++i) timing.add(400,1000);
+    timing.add(900,1100);
+    assert(timing.permille(999)==400 && timing.worst==900 && timing.jitter==100);
+}
+
+static void queue() {
+    ml::Spsc<unsigned,4> ring;
+    unsigned item;
+    for (unsigned i=0;i<4;++i) assert(ring.push(i));
+    assert(!ring.push(4) && ring.dropped==1);
+    for (unsigned i=0;i<4;++i) assert(ring.pop(item) && item==i);
+    assert(!ring.pop(item));
+    ml::Spsc<ml::Sample,32> stream;
+    std::thread producer([&] {
+        for (unsigned i=0;i<120000;++i) {
+            ml::Sample row{};
+            row.us=i; row.r=-int(i);
+            while (!stream.push(row)) std::this_thread::yield();
+        }
+    });
+    for (unsigned i=0;i<120000;++i) {
+        ml::Sample row{};
+        while (!stream.pop(row)) std::this_thread::yield();
+        assert(row.us==i && row.r==-int(i));
+    }
+    producer.join();
+}
+
+static void protocol() {
+    const uint8_t expected[]={0xac,0x5a,1,1,0x44,0x33,0x22,0x11,0x88,0x77,0x66,0x55,
+        3,0,'a','b','c',0x64,0xd3,0x21,0x9a};
+    wire::Packet frame,parser;
+    frame.build(wire::Info,0x11223344,0x55667788,"abc",3);
+    assert(frame.count==sizeof expected && !std::memcmp(frame.data,expected,sizeof expected));
+    for (unsigned i=0;i<sizeof expected;++i) assert(!parser.feed(expected[i]^(i==14)));
+    for (int i=0;i<2;++i)
+        for (unsigned j=0;j<sizeof expected;++j) assert(parser.feed(expected[j])==(j+1==sizeof expected));
+    assert(parser.seq()==0x11223344 && parser.arg()==0x55667788 && parser.op()==wire::Info);
+    frame.build(wire::Block,2,0,"abc",513);
+    assert(!frame.count);
+}
+
+int main(int argc,char** argv) {
+    safety(); calibration(); queue(); protocol();
+    if (argc==2) {
+        // Test the actual compiled C++ layout against the PC decoder.
+        ml::Log<ml::ProgramSample,2> log{777,2,0,0,110,1,5,20,{}};
+        log.rows[1].us=20000;
+        auto& row=log.rows[1];
+        row.l=-42; row.vl=3.25f; row.left=-93; row.reflect[2]=1234;
+        row.measuredR=-207; row.segment=3; row.motion=9;
+        row.phaseFlags=0x12; row.transitionFlags=0x31;
+        row.normalized[3]=223; row.error100=-310; row.derivative=524; row.confident=1;
+        auto file=std::fopen(argv[1],"wb");
+        assert(file && std::fwrite(&log,1,log.bytes(),file)==log.bytes());
+        assert(std::fclose(file)==0);
+    }
+}

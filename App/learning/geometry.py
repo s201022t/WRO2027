@@ -32,7 +32,7 @@ def estimate_geometry(bases, counts_per_rev=None):
         ids.add(m["id"])
         hashes.add(fingerprint)
         key = [m.get(k) for k in ("profile", "firmware", "conditions", "params")]
-        key.append(m["camera"]["calibration"])
+        key.extend((m["camera"]["calibration"], m.get("board"), m.get("calibration_id")))
         if first is not None and first != key:
             raise ValueError("機体、荷重、校正、ファームまたは設定が異なります")
         first = key
@@ -79,6 +79,7 @@ def estimate_geometry(bases, counts_per_rev=None):
     better = (all(after[k]["rmse"] <= before[k]["rmse"]+1e-6 for k in after)
               and any(after[k]["rmse"] < before[k]["rmse"]-1e-6 for k in after))
     outcome = dict(profile=first[0], firmware=first[1], calibration=first[4],
+                   board=first[5], calibration_id=first[6],
                    train=[r[0] for r in train], holdout=[r[0] for r in test],
                    before=before, after=after, accepted=better,
                    proposal=dict(zip(("mmL", "mmR", "track"), map(float, fit))) if better else {})

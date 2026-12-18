@@ -8,3 +8,4 @@ pyqtgraph==0.14.0
 opencv-contrib-python==5.1.0.95
 cryptography==51.0.1
 pytest==9.2.0
+ziglang==0.14.1; sys_platform == "win32"

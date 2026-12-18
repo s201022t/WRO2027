@@ -1,0 +1,400 @@
+"""One persistent experiment per board/profile. There is no remote start command.
+
+Run with python -m App.session. Only the tune command can apply a candidate.
+"""
+import argparse
+import asyncio
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import re
+import struct
+import zlib
+
+from .communication import records, wire
+from .communication.records import encode, sha
+from .communication.wire import PARAMS, PARAM_FORMAT, Flag, Op, pack_settings
+
+TRACK = 3
+MAX_CAP = struct.unpack("<f", struct.pack("<f", .30))[0]
+TERMINAL = {"COLLECTED", "RESTORED", "SAVED", "HALTED"}
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def config_hash(params):
+    return sha(pack_settings(params))
+
+
+def crc(params):
+    return zlib.crc32(pack_settings(params))
+
+
+def numeric(x):
+    return type(x) in (int, float) and math.isfinite(x)
+
+
+def validate_plan(plan, status, params):
+    """Pin a commissioned baseline, test route and immutable, local safety bounds."""
+    from .learning.optimize import search_space
+    from .learning.quality import tolerances
+    require(status.protocol == 2 and status.mode == status.selected == TRACK
+            and status.ready and status.keyed and status.flags & Flag.MOUNTED
+            and status.flags & Flag.ENABLED and not status.uid,
+            "校正・鍵登録済みの Track READY が必要です。保留ログは先に collect してください")
+    require(plan["firmware"] == status.firmware and plan["config_sha256"] == config_hash(params)
+            and crc(params) == status.stored_crc, "保存済み基準設定または firmware 不一致")
+    require(0 < params["cap"] <= MAX_CAP and params["mmL"] and params["mmR"],
+            "出力上限または車輪校正が不正です")
+    route = [plan[k] for k in ("target_mm", "target_deg", "duration_s")]
+    require(all(map(numeric, route)) and struct.pack("<3f", *route) ==
+            struct.pack("<3f", status.distance, status.angle, status.duration),
+            "試験軌道が異なります")
+    require(isinstance(plan["conditions"], dict) and plan["conditions"].get("calibration")
+            and type(plan["save"]) is bool, "校正版・試験条件と保存方針を明示してください")
+    tune = plan["tune"]
+    require({"max_step", "budget", "bounds"} <= set(tune) <= {"max_step", "budget", "bounds", "method"},
+            "試行上限・最大変更幅・探索範囲を明示してください")
+    search_space(tune)
+    for key, (lo, hi) in tune["bounds"].items():
+        require(lo <= params[key] <= hi, f"{key} の承認済み探索範囲を確認してください")
+    limits = plan["limits"]
+    caps = tolerances(limits)
+    require(set(limits) <= set(caps) | {"improvement"}
+            and numeric(limits["improvement"]) and 0 < limits["improvement"] < 1,
+            "採用条件を事前指定してください")
+
+
+def candidate(plan, baseline, delta):
+    """No geometry, tolerances or output limits can change during search."""
+    tune = plan["tune"]
+    bounds = tune["bounds"]
+    require(set(delta) == set(bounds), "未承認の調整係数")
+    for key, value in delta.items():
+        lo, hi = bounds[key]
+        require(numeric(value) and lo <= value <= hi
+                and abs(value - baseline[key]) <= (hi-lo)*tune["max_step"] + 1e-12,
+                f"{key} の変更幅が承認範囲外です")
+    raw = pack_settings(baseline | delta)
+    return dict(zip(PARAMS, PARAM_FORMAT.unpack(raw)))
+
+
+@contextmanager
+def owner(directory):
+    """One writer per hardware ID, released by the OS even on process death."""
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / ".owner").open("a+b") as f:
+        f.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+class Session:
+    def __init__(self, root, board, profile, *, plan=None, runs=1):
+        require(re.fullmatch("[0-9a-f]{16}", board), "board は16桁の16進数です")
+        require(re.fullmatch("[A-Za-z0-9_-]{1,64}", profile), "profile 名が不正です")
+        self.root = Path(root)
+        self.folder = self.root / "Logs" / board / profile
+        self.folder.mkdir(exist_ok=True, parents=True)
+        self.path = self.folder / "checkpoint.json"
+        self.models = self.root / "Models" / "local" / board / profile
+        self.plan = plan
+        self.profile = profile
+        self.board = board
+        contract = dict(board=board, profile=profile, plan=plan, runs=runs)
+        self.state = dict(schema=1, contract=contract, phase="IDENTIFY", trials=[],
+                          stage="search" if plan is not None else "collect", reports={})
+        if self.path.exists():
+            saved = json.loads(self.path.read_bytes())
+            require(sha(encode(saved["state"])) == saved["sha256"], "中断情報が破損しています")
+            self.state = saved["state"]
+            require(self.state["schema"] == 1 and self.state["contract"] == contract,
+                    "別の試験条件または版です。同じ条件で再開してください")
+
+    def checkpoint(self, phase, **changes):
+        self.state.update(phase=phase, **changes)
+        records.write_json(self.path, dict(state=self.state, sha256=sha(encode(self.state))))
+        if phase == "WAIT_LOCAL_START":
+            print(f"{self.profile} {self.state['stage']} {self.state['role']} "
+                  f"#{len(self.state['trials'])+1} 設定照合済み。安全確認後に物理ボタンで開始",
+                  flush=True)
+
+    def start(self, status, params, calibration):
+        if self.plan is not None:
+            validate_plan(self.plan, status, params)
+            require(calibration, "起動時の校正が未完了です")
+        self.checkpoint("WAIT_LOCAL_START", firmware=status.firmware, protocol=status.protocol,
+                        boot=status.boot.hex(), generation=status.generation,
+                        stored_crc=status.stored_crc, baseline=params, expected=params,
+                        route=[status.selected, status.distance, status.angle, status.duration],
+                        role="baseline", started_at=now(), initial_calibration=calibration)
+
+    def identity(self, status):
+        require(status.board.hex() == self.board, "別機体です。通信を中止します")
+        d = self.state
+        if d["phase"] == "IDENTIFY":
+            return
+        require((status.protocol, status.firmware) == (d["protocol"], d["firmware"])
+                and d["route"] == [status.selected, status.distance, status.angle, status.duration],
+                "firmware または軌道が変更されました")
+        if d["phase"] not in ("SAVE", "CHECK_SAVE"):
+            require(status.boot.hex() == d["boot"], "電源再投入を検出。点検後、新規試験が必要です")
+            require((status.generation, status.stored_crc) == (d["generation"], d["stored_crc"]),
+                    "保存済み基準が外部で変更されました")
+
+    def context(self):
+        d = self.state
+        ctx = dict(profile=self.profile + "-" + d["stage"], stage=d["stage"], role=d["role"],
+                   params=d["expected"], config_sha256=config_hash(d["expected"]),
+                   received_at=d["received_at"], conditions=(self.plan or {}).get("conditions", {}),
+                   diagnostics=d["diagnostics"], calibration_id=d["diagnostics"].get("calibration_version"),
+                   trajectory_id=sha(encode(d["route"])), voltage=None, external_position_mm=None)
+        if d["stage"] == "search":
+            ctx["tune"] = self.plan["tune"] | dict(limits=self.plan["limits"])
+        return ctx
+
+    def apply(self, params, role, *, restore=False):
+        d = self.state
+        # All explorations use a local trust region. Never jump across it.
+        if not restore:
+            tune = self.plan["tune"]
+            for key, (lo, hi) in tune["bounds"].items():
+                limit = tune["max_step"]*(hi-lo)
+                if abs(params[key]-d["expected"][key]) > limit + 1e-7*hi:
+                    return self.rollback("候補間の変更幅が上限を超えました")
+        self.checkpoint("SET", target=params, role=role, restore=restore)
+
+    def rollback(self, reason):
+        self.state["reason"] = reason
+        self.apply(self.state["baseline"], "baseline", restore=True)
+
+    def evaluate(self):
+        from .learning import process
+        d = self.state
+        base = self.folder / d["base"]
+        meta = records.verify(base, d["metadata_hash"])
+        result = process(base, self.models)
+        status = result.get("original_status", result["status"])
+        metrics = result["metrics"]
+        internal = metrics.get("internal", {})
+        evidence = dict(stage=d["stage"], role=d["role"], run=meta["run_uuid"],
+                        sha256=meta["sha256"], meta_sha256=d["metadata_hash"],
+                        config_sha256=meta["config_sha256"], status=status, version=result["version"],
+                        failure=result.get("failure"), internal=internal)
+        d["trials"].append(evidence)
+        print(f"{meta['id']:08x} {status} {result['message']}", flush=True)
+        if meta["fault"] or meta["miss"] or result.get("failure") == "safety":
+            self.checkpoint("HALTED", reason="機体異常。点検し電源再投入後に保存済み設定を確認")
+        elif self.plan is None:
+            finished = len(d["trials"]) >= d["contract"]["runs"]
+            self.checkpoint("COLLECTED" if finished else "WAIT_LOCAL_START")
+        elif meta["calibration_id"] != d["initial_calibration"]:
+            self.rollback("途中で校正が変更されたため試験終了")
+        elif (meta["anomalies"] or status == "rejected" or result.get("failure")
+              or not internal.get("ok")):
+            self.rollback("計測または制御性能の基準違反。点検後に再測定")
+        elif d["stage"] == "search":
+            self.search(result)
+        else:
+            self.compare()
+
+    def search(self, result):
+        d = self.state
+        count = len(d["trials"])
+        if count < 5:
+            self.checkpoint("WAIT_LOCAL_START")
+            return
+        proposed = result["proposal"]
+        if count < self.plan["tune"]["budget"] and proposed:
+            self.apply(candidate(self.plan, d["baseline"], proposed), "probe")
+            return
+        best = result["metrics"].get("search", {}).get("best")
+        if not best:
+            return self.rollback("安全範囲内に有効な候補がありません")
+        selected = candidate(self.plan, d["baseline"], best)
+        if selected == d["baseline"] or not any(
+                r["config_sha256"] == config_hash(selected) for r in d["trials"]):
+            return self.rollback("基準を上回る実測候補がありません")
+        d.update(stage="validation", selected=selected)
+        self.apply(d["baseline"], "baseline")
+
+    def compare(self):
+        from .learning import compare
+        d = self.state
+        group = [r for r in d["trials"] if r["stage"] == d["stage"]]
+        require(len({r["internal"]["run_id"] for r in d["trials"]}) == len(d["trials"]),
+                "評価用の走行が重複しています")
+        if len(group) < 10:
+            which = "baseline" if len(group) % 2 == 0 else "selected"
+            self.apply(d[which], which)
+            return
+        final = d["stage"] == "final"
+        pairs = [[a["internal"], b["internal"]] for a, b in zip(group[::2], group[1::2])]
+        report = compare(pairs, self.plan["limits"], final=final)
+        d["reports"][d["stage"]] = report
+        if not report["pass_gate"]:
+            return self.rollback(report["reason"])
+        if not final:
+            d["stage"] = "final"
+            self.apply(d["baseline"], "baseline")
+        elif self.plan["save"]:
+            self.checkpoint("SAVE")
+        else:
+            self.rollback("独立評価通過。保存は指定されていないため基準へ復元")
+
+    async def sync(self, link):
+        """Every write has a durable intent. Re-read after success or reconnect."""
+        d = self.state
+        while d["phase"] not in TERMINAL:
+            s = await link.info()
+            self.identity(s)
+            current = await link.settings()
+            phase = d["phase"]
+            if phase == "IDENTIFY":
+                diag = await link.diagnostics() if s.protocol == 2 else {}
+                self.start(s, current, diag.get("calibration_version"))
+                continue
+            if phase in ("SAVE", "CHECK_SAVE"):
+                require(not s.uid and current == d["selected"] and current == d["expected"],
+                        "保存前の設定が一致しません")
+                if s.generation == d["generation"]+1 and s.stored_crc == crc(current):
+                    self.checkpoint("SAVED", saved_generation=s.generation)
+                else:
+                    require(phase == "SAVE" and s.generation == d["generation"] and s.stored_crc == d["stored_crc"]
+                            and s.boot.hex() == d["boot"] and s.ready,
+                            "保存結果が不明です。設定を確認してください")
+                    if (await link.diagnostics())["calibration_version"] != d["initial_calibration"]:
+                        self.rollback("保存前に校正が変更されました")
+                        continue
+                    require(s.flags & Flag.PROVED, "採用予定設定での正常走行が必要です")
+                    await link.signed(Op.SAVE, status=s)
+                    self.checkpoint("CHECK_SAVE")
+                continue
+            if phase in ("SET", "READBACK"):
+                require(not s.uid and s.ready, "設定中に状態が変化しました")
+                if not d["restore"] and (await link.diagnostics())["calibration_version"] != d["initial_calibration"]:
+                    require(current in (d["expected"], d["target"]), "想定外の設定変更です")
+                    d["expected"] = current
+                    self.rollback("設定前後に校正が変更されました")
+                    continue
+                if current == d["target"]:
+                    self.checkpoint("RESTORED" if d["restore"] else "WAIT_LOCAL_START", expected=current)
+                else:
+                    require(phase == "SET" and current == d["expected"], "設定読戻し不一致。点検してください")
+                    await link.signed(Op.SET, body=pack_settings(d["target"]), status=s)
+                    self.checkpoint("READBACK")
+                continue
+            require(current == d["expected"], "想定外の設定変更です。点検してください")
+            if phase == "WAIT_LOCAL_START":
+                diag = await link.diagnostics() if s.protocol == 2 else {}
+                if not s.uid:
+                    require(s.ready, "開始できません。機体状態を確認してください")
+                    if self.plan is not None and diag["calibration_version"] != d["initial_calibration"]:
+                        self.rollback("開始前に校正が変更されました")
+                        continue
+                    await asyncio.sleep(.4)
+                    continue
+                self.checkpoint("RECEIVE", uid=s.uid, log_crc=s.log_crc, received_at=now(), diagnostics=diag)
+            elif phase == "RECEIVE":
+                require(s.uid == d["uid"] and s.log_crc == d["log_crc"], "受信中にログが変化しました")
+                base, meta = await records.receive(link, s, self.folder, context=self.context())
+                self.checkpoint("ACK", base=base.name, metadata_hash=sha(encode(meta)))
+            elif phase == "ACK":
+                records.verify(self.folder / d["base"], d["metadata_hash"])
+                if s.uid:
+                    require(s.uid == d["uid"] and s.log_crc == d["log_crc"], "ACK 対象が異なります")
+                    await link.signed(Op.ACK, s.uid, status=s)
+                else:
+                    require(s.protocol == 1 or s.acknowledged == d["uid"], "ACK 結果が不明です")
+                self.checkpoint("EVALUATE")
+            elif phase == "EVALUATE":
+                self.evaluate()
+            else:
+                raise ValueError("中断状態が不明です")
+
+    def finish(self):
+        d = self.state
+        if self.plan is not None:
+            report = encode(d)
+            version = sha(report)[:20]
+            dest = self.root / "artifacts" / "models" / version
+            dest.mkdir(parents=True, exist_ok=True)
+            records.atomic(dest / "evaluation.json", report, immutable=True)
+            records.write_json(dest / "manifest.json", dict(
+                version=version, evaluation_sha256=sha(report), status=d["phase"], board=self.board,
+                firmware=d["firmware"], parent=config_hash(d["baseline"]),
+                adopted=d["expected"] if d["phase"] == "SAVED" else None,
+                command=f"python -m App.session tune --board {self.board} "
+                        f"--profile {self.profile} --plan plan.json",
+                plan=d["contract"]["plan"]), immutable=True)
+        print(d["phase"], d.get("reason", ""), self.path)
+        return 2 if d["phase"] == "HALTED" else 0
+
+
+async def run(args):
+    if args.action == "inspect":
+        async with wire.connect(args.address) as link:
+            s = await link.info()
+            params = await link.settings()
+            print(encode(dict(board=s.board.hex(), firmware=s.firmware, protocol=s.protocol,
+                              boot_id=s.boot.hex(), flags=s.flags, pending=s.uid,
+                              mode=wire.MODES[s.selected], config_sha256=config_hash(params),
+                              target_mm=s.distance, target_deg=s.angle, duration_s=s.duration,
+                              diagnostics=await link.diagnostics() if s.protocol == 2 else {},
+                              params=params)).decode(), end="")
+        return 0
+    require(re.fullmatch("[0-9a-f]{16}", args.board), "board は16桁の16進数です")
+    with owner(wire.ROOT / "Logs" / args.board):
+        plan = json.loads(args.plan.read_text("utf-8-sig")) if args.action == "tune" else None
+        require(args.action != "tune" or isinstance(plan, dict), "plan が必要です")
+        session = Session(wire.ROOT, args.board, args.profile, plan=plan, runs=getattr(args, "runs", 1))
+        for retry in range(6):
+            if session.state["phase"] in TERMINAL:
+                break
+            try:
+                async with wire.connect(args.address) as link:
+                    await session.sync(link)
+            except (ConnectionError, TimeoutError) as exc:
+                if retry == 5:
+                    raise
+                print(f"通信再開 {retry+1}/5 {exc}", flush=True)
+                await asyncio.sleep(1)
+        return session.finish()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_subparsers(dest="action", required=True)
+    for action in ("inspect", "collect", "tune"):
+        cmd = actions.add_parser(action)
+        cmd.add_argument("--address", default="")
+        if action != "inspect":
+            cmd.add_argument("--board", required=True, type=str.lower)
+            cmd.add_argument("--profile", required=True)
+        if action == "tune":
+            cmd.add_argument("--plan", type=Path, required=True)
+        elif action == "collect":
+            cmd.add_argument("--runs", type=int, default=1, choices=range(1, 301), metavar="N")
+    try:
+        return asyncio.run(run(parser.parse_args()))
+    except (OSError, ValueError, TypeError, KeyError, KeyboardInterrupt) as exc:
+        parser.exit(2, f"中断 {exc}。一時設定の可能性があるため再走行せず確認してください。\n")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

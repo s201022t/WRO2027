@@ -4,8 +4,18 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import zlib
 
 import numpy as np
+
+
+class SafetyViolation(ValueError):
+    """A fresh upload cannot clear a physical fault or deadline violation."""
+
+
+def run_key(meta):
+    return canonical([meta.get("board"), meta.get("boot_id"), meta.get("session"),
+                      meta["id"]]).decode()
 
 
 def number(value, label: str) -> float:
@@ -29,7 +39,12 @@ def read_meta(base: Path) -> dict:
         raise ValueError("走行メタデータは辞書形式で指定してください")
     vision = base.with_suffix(".vision.json")
     if "camera" not in meta and vision.exists():
-        meta["camera"] = json.loads(vision.read_text("utf-8-sig"))
+        try:
+            meta["camera"] = json.loads(vision.read_text("utf-8-sig"))
+        except (OSError, ValueError):
+            meta["camera"] = dict(valid=False, reason="外部評価ファイルが読み込めません")
+    if meta.get("camera") is not None and not isinstance(meta["camera"], dict):
+        meta["camera"] = dict(valid=False, reason="外部評価が辞書形式ではありません")
     return meta
 
 
@@ -40,10 +55,14 @@ def check_run(meta: dict) -> None:
     if not 0 < meta["id"] < 2**32:
         raise ValueError("走行 ID が範囲外です")
     if meta["fault"] or meta["miss"]:
-        raise ValueError(f"異常停止 {meta['fault']} / 期限超過 {meta['miss']} 回")
+        raise SafetyViolation(f"異常停止 {meta['fault']} / 期限超過 {meta['miss']} 回")
+    if meta.get("schema", 1) not in (1, 2) or meta["mode"] not in (0, 1, 2, 3, 5):
+        raise ValueError("未対応のログ版・動作モードです")
+    if meta.get("anomalies") or meta.get("diagnostics", {}).get("log_drops"):
+        raise ValueError("受信時に異常が検出されました")
     if not 2 <= meta["count"] <= 8000 or not 1 <= meta["stride"] <= 120000:
         raise ValueError("行数または間引き幅が範囲外です")
-    if meta["mode"] and meta["stride"] != 1:
+    if meta["mode"] in (1, 2, 3) and meta["stride"] != 1:
         raise ValueError("間引きログを学習には使えません")
     if meta["mode"] in (1, 2, 3):
         for name in ("firmware", "profile"):
@@ -54,31 +73,83 @@ def check_run(meta: dict) -> None:
             raise ValueError("走行時パラメーターがありません")
         for key, value in params.items():
             number(value, key)
-        if not params.get("mmL") or not params.get("mmR"):
+        if not all(float(np.float32(.0001)) <= abs(params.get(key, 0)) <= 10
+                   for key in ("mmL", "mmR")):
             raise ValueError("左右の符号付き mm/count が未校正です")
 
 
 def read_rows(base: Path, meta: dict) -> np.ndarray:
     check_run(meta)
+    if "sha256" in meta:
+        from ..communication.records import unpack
+        blob = base.with_suffix(".bin").read_bytes()
+        if digest(blob) != meta["sha256"]:
+            raise ValueError("原本ハッシュ不一致")
+        if meta.get("device_crc32") is not None and zlib.crc32(blob) != meta["device_crc32"]:
+            raise ValueError("機体ログ CRC 不一致")
+        header, _ = unpack(blob, meta["id"], meta.get("schema", 1))
+        for k in ("mode", "count", "stride", "miss", "fault", "session", "index"):
+            if k in header and header[k] != meta.get(k):
+                raise ValueError(f"原本と {k} が一致しません")
+    if ("csv_sha256" in meta
+            and digest(base.with_suffix(".csv").read_bytes()) != meta["csv_sha256"]):
+        raise ValueError("CSV ハッシュ不一致")
+    if "config_sha256" in meta:
+        from ..communication.wire import pack_settings
+        if digest(pack_settings(meta["params"])) != meta["config_sha256"]:
+            raise ValueError("設定ハッシュが一致しません")
     data = np.genfromtxt(base.with_suffix(".csv"), delimiter=",", names=True,
                          encoding="utf-8-sig", ndmin=1, loose=False)
     required = {"us", "left", "right", "yaw_deg", "rate_dps", "target_l",
                 "target_r", "duty_l_1000", "duty_r_1000", "exec_us",
                 "late_us", "stale_ticks", "imu_read_us",
                 "line0", "line1", "line2", "line3"}
+    v2 = meta.get("schema") == 2
+    if v2:
+        required.update(("measured_l", "measured_r", "segment_id", "motion_type",
+                         "phase_flags", "transition_flags"))
+        if meta["mode"] == 5:
+            if np.any(data["reserved"] >= meta["stride"]):
+                raise ValueError("ライン検出遅延が記録間隔以上です")
+            required.update(("norm0", "norm1", "norm2", "norm3", "error_100",
+                             "derivative", "mark", "pending", "confident", "reserved"))
     if not required.issubset(data.dtype.names or ()) or len(data) != meta["count"]:
         raise ValueError("CSV の列または行数が一致しません")
     if any(not np.isfinite(data[k]).all() for k in data.dtype.names):
         raise ValueError("CSV に欠損・非有限値があります")
+    if "seq" in data.dtype.names and np.any(np.diff(data["seq"]) != 1):
+        raise ValueError("連番の欠落・重複です")
     for name in required - {"yaw_deg", "rate_dps", "target_l", "target_r"}:
         if np.any(data[name] != np.trunc(data[name])):
             raise ValueError(f"{name} は整数である必要があります")
     gap = np.diff(data["us"])
-    if data["us"][0] < 0 or np.min(gap) <= 0 or np.max(gap) > meta["stride"] * 1600:
+    period = 1000*meta["stride"]
+    if (data["us"][0] < 0 or np.min(gap) < period-600 or np.max(gap) > period+600
+            or np.max(abs(data["us"]-data["us"][0]-np.arange(len(data))*period)) >= 1000):
         raise ValueError("ログの時刻逆転または時間欠損を検出しました")
+    if np.any(data["exec_us"]+data["late_us"] >= 1000) and meta["mode"]:
+        raise SafetyViolation("制御期限超過を検出しました")
+    if v2:
+        for name in ("segment_id", "motion_type", "phase_flags", "transition_flags"):
+            if data[name].min() < 0 or data[name].max() > 255:
+                raise ValueError(f"{name} が範囲外です")
+        if np.any((data["phase_flags"].astype(int) & 15) > 6):
+            raise ValueError("動作状態が不正です")
+        if (np.any(data["segment_id"] > 32) or np.any(data["motion_type"] > 9)
+                or np.any((data["transition_flags"].astype(int) & 15) > 4)):
+            raise ValueError("区間 ID・動作種別・遷移が不正です")
+        if meta["mode"] == 5:
+            for name in ("norm0", "norm1", "norm2", "norm3", "mark", "pending",
+                         "confident", "reserved", "error_100", "derivative"):
+                lo, hi = (-32768, 32767) if name in ("error_100", "derivative") else (0, 255)
+                if data[name].min() < lo or data[name].max() > hi:
+                    raise ValueError(f"{name} が範囲外です")
+        if max(abs(data["measured_l"]).max(), abs(data["measured_r"]).max()) > 2500:
+            raise SafetyViolation("車輪速度が異常です")
     for name, low, high in (
         ("left", -(2**31), 2**31 - 1), ("right", -(2**31), 2**31 - 1),
         ("stale_ticks", 0, 2), ("rate_dps", -1050, 1050),
+        ("target_l", -1200.01, 1200.01), ("target_r", -1200.01, 1200.01),
         ("duty_l_1000", -1000, 1000), ("duty_r_1000", -1000, 1000),
         ("exec_us", 0, 65535), ("late_us", 0, 65535), ("imu_read_us", 0, 65535),
         *((f"line{i}", 0, 4095) for i in range(4)),
@@ -94,7 +165,8 @@ def timing(data: np.ndarray) -> dict:
                    ("period_us", np.diff(data["us"]))):
         result[key] = dict(mean=float(x.mean()), std=float(x.std()),
                            p95=float(np.percentile(x, 95)),
-                           p99=float(np.percentile(x, 99)), max=float(x.max()))
+                           p99=float(np.percentile(x, 99)), p999=float(np.percentile(x, 99.9)),
+                           max=float(x.max()))
     result["stale_fraction"] = float(np.mean(data["stale_ticks"] != 0))
     return result
 
@@ -103,7 +175,7 @@ def stats(errors) -> dict:
     x = np.asarray(errors, dtype=float)
     if not x.size or not np.isfinite(x).all():
         raise ValueError("誤差データを確認してください")
-    return dict(mae=float(np.mean(abs(x))), bias=float(x.mean()),
+    return dict(mae=float(np.mean(abs(x))), bias=float(x.mean()), median=float(np.median(x)),
                 rmse=float(np.sqrt(np.mean(x**2))), std=float(x.std()),
                 p95_abs=float(np.percentile(abs(x), 95)), max_abs=float(max(abs(x))))
 
