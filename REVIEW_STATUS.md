@@ -1,6 +1,6 @@
 # 統合レビュー台帳
 
-2026-12-18 更新。着手時の main は 6c5e183。01・02 の対象 1079475、03 の対象 d8f6c8b から着手時まで実装の差分なし。以下は 7850315（23b80b0 に統合）と codex/firmware-verification の作業ツリーを合わせた評価。旧指摘は同じ課題の行に統合した。過去資料の実測前の数値は目標・仮説として扱う。
+2026-12-21 更新。着手時の main は 6c5e183。01・02 の対象 1079475、03 の対象 d8f6c8b から着手時まで実装の差分なし。以下は 7850315（23b80b0 に統合）と PR #2（767f777）、codex/offline-validation の作業ツリーを合わせた評価。旧指摘は同じ課題の行に統合した。過去資料の実測前の数値は目標・仮説として扱う。
 
 * M は [統合指示書](WRO2027_MASTER_DEVELOPMENT.txt) 冒頭、S は [機体仕様](WRO2027_ROBOT_SPEC.txt) の章。01 は [初回レビュー](WRO2027_CODEX_REVIEW.txt) §1 の同名 ID と付記の章、02 は [追加レビュー](WRO2027_CODEX_REVIEW_02.txt) の章、03 は [統合レビュー](WRO2027_CODEX_REVIEW_03.txt) の見出し。
 * **全行とも実機証拠なし、実機未検証。HARDWARE_VERIFIED は0件。** TESTED は記したソフトウェア試験の範囲で合格、IMPLEMENTED は実装・ビルドのみ、OPEN は重要な残件あり、DEFERRED は条件待ち。各行の右端が受入に残る作業。性能改善、走行成功率、競技適合を認定していない。
@@ -8,14 +8,16 @@
 
 ## 試験の根拠
 
-[README の環境設定](README.md)後、ルートで `python -m pytest -q --tb=short Tests` を実行。**63件合格、17.73秒**。下記の符号は各行の試験コマンドと結果を示す。個別再現は Tests を表のファイルに置換する。
+[README の環境設定](README.md)後、ルートで `python -m pytest -q --tb=short Tests` を実行。**102件合格（Python 100件、ホスト C++ 2件を分割確認）**。下記の符号は各行の試験コマンドと結果を示す。個別再現は Tests を表のファイルに置換する。
 
 |符号|対象|結果・証拠の範囲|
 |---|---|---|
 |F|Tests/test_firmware.py|2件合格。C++17 の runtime.cpp と motion.cpp をコンパイル・実行し、C++ 生成の V2 バイナリも Python で照合|
 |C|Tests/test_communication.py|5件合格。フレーム破損・分割、排他、再送、部分ファイル、OTA の模擬応答と署名対象|
-|S|Tests/test_session.py|11件合格。模擬機体と解析的入力で26走の採用経路、復元、通信・電源・保存障害、条件変更、原本からの指標再計算。報告のハッシュを更新しても誤った指標を検出|
+|S|Tests/test_session.py|21件合格。中断取消、別操作の検知、SAVE前の走行順再検査。模擬機体と解析的入力で26走の採用経路、復元、通信・電源・保存障害、条件変更、原本からの指標再計算。報告のハッシュを更新しても誤った指標を検出|
 |Q|Tests/test_learning.py と Tests/test_quality.py|15＋23件合格。ログ異常、移行・同時更新、同定、候補、独立評価、時間内訳|
+|H|Tests/test_holdout.py|13件合格。P1-02 / P0-ML の App/learning/holdout.py で別セッションの固定 FF 誤差と原本重複排除を確認|
+|T|Tests/test_benchmark.py|16件合格。P0-HW の App/benchmark.py で単・双の診断差、欠落、条件不一致を確認|
 |V|Tests/test_vision.py|7件合格。任意の外部評価処理|
 |R| `pio run -d Robot -e motion2350 -j 2` と `pio run -d Robot -e single -j 2` |両方成功。既定 Passive・未登録鍵。実行・書込なし|
 |B| `pio run -d Bridge -e xiao -j 2` |成功。既存 Bridge のビルド。BLE 実通信なし|
@@ -60,4 +62,4 @@
 |P1-ARM|M、03旋回|DEFERRED|motion.h、settings.h。逐次実行と電源承認、ログを維持。並列化は保留|F R。並列試験なし|機械干渉、電流、保持反力、完了検知と安全姿勢が確認できた場合に限定|
 |P1-VISION|01§7F、03映像|DEFERRED|App/vision/measure.py の保存形式を修正。外部評価は任意。旧映像の未校正区間は教師に使わない|V Q|必要時のみ校正済み独立計測を行う|
 |P1-RULES|S5、02§7/9、03統合|DEFERRED|settings.h、main.cpp、README。練習と固定 Program、wireless=false、XIAO 停止手順を分離|R B は練習用のみ|2027年国内正式規則の公開後に寸法・電源・時間・通信・AI 利用等を照合し、PC なし・無線停止を実機確認|
-|P0-MGMT|M管理、01§5–7、02§6/8、03管理|TESTED|表題のみだった README を拡充。AGENTS、台帳、引継ぎ、requirements.txt、Tools/env.ps1、.github/workflows/ci.yml、Tests を整備|F C S Q V R B。ローカル実行|リモート CI、別 PC のクリーン環境と実測証拠の登録は未確認。鍵・大量原本は Git から除外|
+|P0-MGMT|M管理、01§5–7、02§6/8、03管理|TESTED|表題のみだった README を拡充。AGENTS、台帳、引継ぎ、requirements.txt、Tools/env.ps1、.github/workflows/ci.yml、Tests を整備|F C S Q V R B。ローカル実行|PR #2 の CI は全件成功。追加分の CI、別 PC のクリーン環境と実測証拠の登録は未確認。鍵・大量原本は Git から除外|

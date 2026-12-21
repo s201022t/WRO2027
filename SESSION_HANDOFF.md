@@ -1,13 +1,14 @@
 # セッション引継ぎ
 
-2026-12-18 更新。作業場所はこのチェックアウトのルート。次回は [AGENTS.md](AGENTS.md)、[統合指示書](WRO2027_MASTER_DEVELOPMENT.txt) 全文、[レビュー台帳](REVIEW_STATUS.md)、実測結果を確認し、下記の Git 差分を保護する。
+2026-12-21 更新。作業場所はこのチェックアウトのルート。次回は [AGENTS.md](AGENTS.md)、[統合指示書](WRO2027_MASTER_DEVELOPMENT.txt) 全文、[レビュー台帳](REVIEW_STATUS.md)、実測結果を確認し、下記の Git 差分を保護する。
 
 ## 再開点
 
-- 現在のブランチは `codex/firmware-verification`。HEAD は `23b80b0aaa21979a4023d5f4e68ca88b39dcee59`（PR #1 のマージ、再開時のローカル main・origin/main と一致）。今回の追加修正は作業ツリーにあり未コミット。ステージ、push、機体転送はしていない。
+- 作業ブランチは codex/offline-validation。開始時 HEAD は 767f777（origin/main）。16a07eb と 4d724dc は [PR #2](https://github.com/s201022t/WRO2027/pull/2) でマージ済み。Linux の Qt 依存不足を修正後、同 PR の CI は全件合格。
+- 続きで records と logs の原本・CSV・ヘッダー照合、session の保存前監査と restore、App.benchmark、App.learning.holdout を追加。旧 checkpoint では試験を再開しない。使い方は README 参照。追加分はローカルのみ。
 - 元の基点は 6c5e183。統合指示書の当初の全272行と収録4原本を照合して AGENTS、台帳、引継ぎを先に作成。最初の実装は codex/integrated-development の 7850315 に含まれ、上記マージに反映済み。初回分も調査する場合は `git diff 6c5e183 HEAD` を参照。旧資料の実装状況はその時点の記録として保持した。
 - 追加分は起動時の基板・設定検査、停止確認、LED、白黒校正、設定世代切替、実ビルド修正、PC の走行別解析・採用報告再照合、比較中の許容値違反による即時復元、履歴再開、テスト、運用手順。受入残件は台帳の各行を参照。
-- 実機記録、実測ゲイン、採用済みモデルなし。自動テストはホスト C++、合成ログ、通信モック。実機試験、書込、実鍵の生成・登録、実 BLE、OTA、競技運用、別 PC とリモート CI は未検証。**Passive、enable=false、powerVerified=false、servoPowerVerified=false、mmL/mmR=0 を維持。**
+- 実機記録、実測ゲイン、採用済みモデルなし。自動テストはホスト C++、合成ログ、通信モック。実機試験、書込、実鍵の生成・登録、実 BLE、OTA、競技運用、別 PC と追加分のリモート CI は未検証。**Passive、enable=false、powerVerified=false、servoPowerVerified=false、mmL/mmR=0 を維持。**
 
 ## 再現コマンド
 
@@ -30,7 +31,7 @@ python -m App.session --help
 git diff --check
 ```
 
-全63件合格（17.73秒）。模擬26走の原本からの全指標再計算と報告値の不一致検出も確認。ビルドは3構成成功。Robot は未登録鍵の Passive、Bridge は xiao。ローカルの .cache 内に host.log、motion2350.log、single.log、xiao.log がある。ビルド ID は Robot/identity.py によるソース・フラグ由来の値。ファームウェアの真正性や性能の証拠には使わない。
+102件を分割確認。比較ツールの旧形式限定と評価時の未定義 np を修正。Windows 子プロセス異常後の再実行で Python 100件が合格。Zig がメモリ不足で失敗したホスト2件は python -m pytest -q Tests/test_firmware.py で別途合格（.cache/cpp.log）。模擬26走の原本からの全指標再計算と報告値の不一致検出も確認。ビルドは3構成成功。Robot は未登録鍵の Passive、Bridge は xiao。ローカルの .cache 内に host.log、recheck-motion2350.log、recheck-single.log、recheck-xiao.log がある。ビルド ID は Robot/identity.py によるソース・フラグ由来の値。ファームウェアの真正性や性能の証拠には使わない。
 
 |環境|静的 RAM 使用 B|Flash 使用 B|生成物またはビルド ID|
 |---|---:|---:|---|

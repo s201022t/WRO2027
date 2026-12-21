@@ -84,12 +84,25 @@ tune は鍵登録済み Track の固定軌道、保存済み基準設定、起�
 
 ## 中断、復旧、共有
 
+中断した tune を取り消す場合は `python -m App.session restore --board <機体ID> --profile track01 --plan plan.json` を使う。同一の起動・機体・プラン・保存世代で、保留ログがなく、現在値が既知の場合のみ基準設定に戻して読戻す。試走・採用は行わない。旧版の checkpoint は再開できない。原本を保全し、設定を点検後に新しい profile を使う。SAVE 直前には全原本から内部指標を再計算し、校正と試行順も照合する。
+
 * 原本、CSV、メタデータ、checkpoint は `Logs/<board>/<profile>/`、SQLite と候補モデルは `Models/local/<board>/<profile>/`。CRC32、SHA-256、機体・起動・走行 ID、設定を照合し、保存済みファイルの検査後に ACK する。PC 停止や切断時は同じ機体・引数・プランで再実行する。別機体、別起動、異なる設定、破損時は上書きせず点検する。途中の無線設定は電源再投入で最後の保存設定へ戻る。機体 RAM にしかない未転送分は機体電源断で失われるため、未受信のまま電源を切らない。安全上の電源遮断を最優先する。
 * HALTED は原因点検と再設定照合後に新しい profile を使う。RESTORED は基準への復元、SAVED は保存結果の照合済み。署名は書き込み要求に対するもので、無線の秘匿性や相手機体の暗号学的認証を保証しない。
 * 小さい評価 JSON と manifest を `artifacts/models/<版>/` に出力する。verify は無線接続せず、--logs なしでも版・機体・設定と採用時の判定を照合できる。--logs 指定時は原本と条件を照合し、内部指標のある走行を再計算する。結果の recomputed_runs が再計算した件数。故障などで指標のない走行は原本照合に限る。共有前に個人情報を点検し、必要な数値モデルのみ版・出典とともに管理する。秘密鍵・大量原本は Git 対象外。ハッシュは真正性の保証にはならない。
 * C++ 変更時だけ `python Tools/upload.py Robot/.pio/build/motion2350/firmware.bin --board <機体ID>`。登録鍵、対象、保留ログなし、停止中を確認する。START・各 DATA・END を署名し、機体で最終 SHA-256、再起動後にビルド ID と READY を確認する。中断・不一致時は再走行せず本体を点検し、必要なら既知の安全な版を USB で復旧する。別ビルドの設定スロットは取り込まない。
 
 ## 周期と走行の比較
+
+単コアとデュアルコアを別々の profile で collect し、同じ空でない `--conditions conditions.json` を指定する。次のコマンドは無線通信を行わない。
+
+```powershell
+python -m App.benchmark --single Logs/<board>/single01/<run>.json --dual Logs/<board>/dual01/<run>.json
+python -m App.learning.holdout --models Models/local/<board>/ff01 --version <20桁の版> --output Logs/<board>/evaluation.json Logs/<board>/ff02
+```
+
+benchmark は両方の機体ログと既定のビルド済み firmware.bin を照合する。保存した旧バイナリは `--single-image` と `--dual-image` で指定できる。集計値の差はデュアルコアから単コアを引いた値。終了コード0は両方の目標達成、1は未達または診断不足、2は比較中止。間引き行から全周期の P99.9 を補完しない。
+
+holdout は学習元とは別の起動・セッションで取得した AutoFF 8走を1組として、固定した物理 FF の出力予測誤差を左右・方向・条件別に集計する。末尾に評価用フォルダを複数指定できる。日付や荷重は各 collect で記録する。再学習や機体への書込みは行わず、閉ループ走行の改善は別に評価する。
 
 Core0 が入力取得、推定、追従、制動、出力を担当する。Core1 は事前計画、固定長キュー消費、停止中の UART、設定・OTA を担当する。単コア比較用の single は同じピンと制御ロジックを使う。両版とも Passive の READY で USB から `t` を送り、次の物理押下で120秒間記録する。通常は6秒。各版で同じセンサー・配線・負荷を使い、期限超過、欠落、実行時間 P99.9、最大、左右速度推定遅延を比較する。目標は1 ms 周期、超過・欠落ゼロ、P99.9 が500 µs以下、最大1000 µs未満。受動試験後に制御・サーボ負荷時も測る。
 

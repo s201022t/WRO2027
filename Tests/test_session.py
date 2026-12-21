@@ -87,6 +87,7 @@ class Device:
             assert d["reports"]["final"]["pass_gate"]
             self.s = replace(self.s, generation=1, stored_crc=crc(self.settings_now), flags=71)
         self.actions.append(op)
+        self.s = replace(self.s, challenge=len(self.actions).to_bytes(16, "little"))
         if op in self.drop_after:
             self.drop_after.remove(op)
             raise ConnectionError("response lost")
@@ -125,6 +126,7 @@ def test_same_budget_interleaved_trials_and_lost_set_save_ack(tmp_path):
     with pytest.raises(ValueError):
         verify_report(manifest.parent, "deadbeefdeadbeef")
     report = manifest.parent / "evaluation.json"
+    assert "nonce" not in json.loads(report.read_bytes())
     report.write_bytes(report.read_bytes()+b" ")
     with pytest.raises(ValueError, match="ハッシュ"):
         verify_report(manifest.parent, BOARD)
@@ -273,3 +275,77 @@ except OSError:
     with owner(tmp_path):
         assert subprocess.run(args, timeout=30).returncode == 5
     assert subprocess.run(args, timeout=30).returncode == 0
+
+
+def interrupted(tmp_path):
+    dev = Device()
+    dev.session = Session(tmp_path, BOARD, "trial", plan=PLAN)
+    dev.session.start(dev.s, BASELINE, 1)
+    trial = candidate(PLAN, BASELINE, {"kpL": .00152, "kpR": .00152})
+    dev.session.apply(trial, "probe")
+    dev.session = Session(tmp_path, BOARD, "trial", plan=PLAN)
+    return dev, trial
+
+
+def test_cancel_ambiguous_set_only_restores_known_config(tmp_path):
+    dev, trial = interrupted(tmp_path)
+    dev.settings_now = trial
+    dev.drop_after = {Op.SET}
+    with pytest.raises(ConnectionError):
+        asyncio.run(dev.session.restore(dev))
+    dev.session = Session(tmp_path, BOARD, "trial", plan=PLAN)
+    asyncio.run(dev.session.restore(dev))
+    assert dev.actions == [Op.SET] and dev.settings_now == BASELINE
+    assert dev.session.state["phase"] == "RESTORED"
+
+
+def test_cancel_unapplied_candidate_sends_nothing(tmp_path):
+    dev, _ = interrupted(tmp_path)
+    asyncio.run(dev.session.restore(dev))
+    assert not dev.actions and dev.session.state["phase"] == "RESTORED"
+
+
+@pytest.mark.parametrize("change", ["settings", "ack", "pending", "boot", "generation"])
+def test_foreign_changes_prevent_resume_and_restore(tmp_path, change):
+    dev, _ = interrupted(tmp_path)
+    if change == "settings":
+        dev.settings_now = BASELINE | {"kpL": .00148}
+    else:
+        dev.s = replace(dev.s, **{"ack": {"acknowledged": 123}, "pending": {"uid": 8},
+                                  "boot": {"boot": b"new boot"},
+                                  "generation": {"generation": 1}}[change])
+    for action in (dev.session.sync, dev.session.restore):
+        with pytest.raises(ValueError):
+            asyncio.run(action(dev))
+    assert not dev.actions
+
+
+def test_changed_nonce_blocks_blind_candidate_retry(tmp_path):
+    dev, _ = interrupted(tmp_path)
+    dev.s = replace(dev.s, challenge=b"y"*16)
+    with pytest.raises(ValueError, match="別の操作"):
+        asyncio.run(dev.session.sync(dev))
+    assert not dev.actions
+
+
+def test_old_checkpoint_cannot_resume_unsafely(tmp_path):
+    dev, _ = interrupted(tmp_path)
+    state = dev.session.state
+    del state["nonce"]
+    state["schema"] = 1
+    records.write_json(dev.session.path, dict(state=state, sha256=records.sha(records.encode(state))))
+    with pytest.raises(ValueError, match="旧版"):
+        Session(tmp_path, BOARD, "trial", plan=PLAN)
+
+
+def test_presave_audit_detects_swapped_trials(tmp_path):
+    class Swapped(Device):
+        async def info(self):
+            d = self.session.state
+            if d["phase"] == "SAVE":
+                d["trials"][0], d["trials"][2] = d["trials"][2], d["trials"][0]
+            return await super().info()
+    dev = Swapped()
+    with pytest.raises(ValueError, match="試験条件"):
+        run_session(tmp_path, dev)
+    assert Op.SAVE not in dev.actions
