@@ -171,12 +171,18 @@ def passes(y, caps):
             and all(abs(number(y[k], k)) <= ceiling for k, ceiling in caps.items()))
 
 
+def success_lower95(passed, trials):
+    """Exact one-sided lower bound for a fixed set of independent trials."""
+    if not 0 <= passed <= trials or trials < 1:
+        raise ValueError("成功数・試行数が不正です")
+    return float(beta.ppf(.05, passed, trials-passed+1)) if passed else 0.
+
+
 def _report(group, caps):
     passed = sum(passes(y, caps) for y in group)
     n = len(group)
     out = dict(trials=n, failures=n-passed, failure_rate=(n-passed)/n,
-               # Exact one-sided 95% lower bound, assuming independent trials.
-               success_lower95=float(beta.ppf(.05, passed, n-passed+1)) if passed else 0.)
+               success_lower95=success_lower95(passed, n))
     for k in {"duration_s", "speed_rmse", *caps}:
         v = np.array([number(y[k], k) for y in group])
         out[k] = dict(median=float(np.median(abs(v))), p95=float(np.percentile(abs(v), 95)),

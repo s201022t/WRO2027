@@ -13,7 +13,7 @@ import numpy as np
 
 from .communication import records
 from .learning.logs import read_rows
-from .learning.quality import breakdown
+from .learning.quality import breakdown, success_lower95
 from .session import config_hash, require
 
 
@@ -36,6 +36,17 @@ def timing_summary(valid):
                 external_minus_observed_s=distribution(differences),
                 absolute_difference_s=distribution([abs(x) for x in differences]),
                 observed_total_s=distribution([r["timing"]["total_s"] for r in valid]))
+
+
+def competition_summary(runs):
+    passed = [r for r in runs if r["failure"] is None and r.get("success") is True]
+    failed = sum(r["failure"] is not None or r.get("success") is False for r in runs)
+    n = len(runs)
+    unknown = n - len(passed) - failed
+    return dict(successes=len(passed), failures=failed, unknown=unknown,
+                success_rate=None if unknown else len(passed)/n,
+                success_lower95=None if unknown else success_lower95(len(passed), n),
+                successful_timing=timing_summary(passed))
 
 
 def summarize(runs):
@@ -65,12 +76,20 @@ def summarize(runs):
         subset = [r for r in valid if r["timing"]["end_observed"] == observed]
         by_end[name] = dict(n=len(subset), **timing_summary(subset))
     return dict(trials=len(runs), failures=dict(failures), failure_rate=sum(failures.values())/len(runs),
-                **timing_summary(valid), by_end=by_end,
+                **timing_summary(valid), by_end=by_end, competition=competition_summary(runs),
                 unobserved_ends=by_end["unobserved"]["n"], sequences=paths,
                 sources=[{k: v for k, v in r.items() if k != "timing"} for r in runs])
 
 
-def compare(folders, timing=None):
+def compare(folders, timing=None, outcomes=None):
+    results = {}
+    if outcomes is not None:
+        require(isinstance(outcomes, list) and outcomes, "競技結果は空でない配列で指定してください")
+        for entry in outcomes:
+            require(isinstance(entry, dict) and type(entry.get("success")) is bool,
+                    "競技結果の success は真偽値で指定してください")
+            require(entry["run"] not in results, "競技結果の走行 ID 重複")
+            results[entry["run"]] = entry
     measurements = {}
     if timing is not None:
         require(isinstance(timing, list) and timing, "外部計時は空でない配列で指定してください")
@@ -139,14 +158,20 @@ def compare(folders, timing=None):
             if measurement is not None:
                 require(measurement["sha256"] == meta["sha256"], "外部計時と原本が不一致です")
             external = measurement["seconds"] if measurement is not None else None
+            outcome = results.pop(uid, None)
+            if outcome is not None:
+                require(outcome["sha256"] == meta["sha256"], "競技結果と原本が不一致です")
+                require(not outcome["success"] or failure is None, "異常試行は成功にできません")
             groups[meta["firmware"], meta["config_sha256"]].append(
                 dict(run=uid, sha256=meta["sha256"], failure=failure, fault=meta["fault"],
+                     success=outcome["success"] if outcome else None,
                      external_minus_observed_s=external-observed["total_s"]
                      if observed and external is not None else None,
                      timing=observed, external_s=external,
                      observed_s=observed["total_s"] if observed else None,
                      end_observed=observed["end_observed"] if observed else None))
     require(not measurements, "対象外の走行の外部計時があります")
+    require(not results, "対象外の走行の競技結果があります")
     require(groups, "走行記録がありません")
     return dict(context=common, groups=[dict(firmware=fw, config_sha256=cfg, **summarize(runs))
                                         for (fw, cfg), runs in groups.items()])
@@ -156,11 +181,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folders", nargs="+", type=Path)
     parser.add_argument("--timing", type=Path, help="同じ動作を外部計時した JSON 配列")
+    parser.add_argument("--outcomes", type=Path, help="走行別の競技成否を記録した JSON 配列")
     args = parser.parse_args()
     try:
         timing = json.loads(args.timing.read_text("utf-8-sig")) if args.timing else None
         require(not args.timing or timing is not None, "外部計時が空です")
-        print(records.encode(compare(args.folders, timing)).decode(), end="")
+        outcomes = json.loads(args.outcomes.read_text("utf-8-sig")) if args.outcomes else None
+        require(not args.outcomes or outcomes is not None, "競技結果が空です")
+        print(records.encode(compare(args.folders, timing, outcomes)).decode(), end="")
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         parser.exit(2, f"比較中止 {error}\n")
 

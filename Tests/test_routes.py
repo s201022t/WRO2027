@@ -35,6 +35,49 @@ def test_halted_runs_count_as_failures_only(tmp_path):
         compare([good, other])
 
 
+def test_competition_outcomes_and_clock(tmp_path):
+    folders = [capture(tmp_path, "good", b"aaaaaaaa"),
+               capture(tmp_path, "halt", b"bbbbbbbb", fault=True)]
+    initial, = compare(folders)["groups"]
+    assert initial["competition"]["unknown"] == 1
+    assert initial["competition"]["success_lower95"] is None
+    assert initial["competition"]["success_rate"] is None
+    good, halt = [dict(run=s["run"], sha256=s["sha256"], success=True)
+                  for s in initial["sources"]]
+    clock = [dict(run=good["run"], sha256=good["sha256"], seconds=.31)]
+    result, = compare(folders, clock, [good])["groups"]
+    comp = result["competition"]
+    assert comp["success_rate"] == .5 and comp["failures"] == 1
+    assert comp["success_lower95"] == pytest.approx(1-.95**.5)
+    assert comp["successful_timing"]["external_s"]["median"] == .31
+    lost, = compare(folders, clock, [good | dict(success=False)])["groups"]
+    assert lost["failure_rate"] == .5
+    assert lost["competition"]["success_lower95"] == 0
+    assert lost["competition"]["successful_timing"]["external_s"] is None
+    with pytest.raises(ValueError, match="異常試行"):
+        compare(folders, outcomes=[halt])
+
+
+@pytest.mark.parametrize("change", [dict(success=1), dict(success="false"), dict(success=None),
+                                    dict(run="other"), dict(sha256="bad")])
+def test_invalid_outcomes(tmp_path, change):
+    folder = capture(tmp_path, "good", b"aaaaaaaa")
+    source = compare([folder])["groups"][0]["sources"][0]
+    entry = dict(run=source["run"], sha256=source["sha256"], success=True)
+    with pytest.raises(ValueError):
+        compare([folder], outcomes=[entry | change])
+
+
+def test_duplicate_outcomes_and_small_sample(tmp_path):
+    folder = capture(tmp_path, "good", b"aaaaaaaa")
+    source = compare([folder])["groups"][0]["sources"][0]
+    entry = dict(run=source["run"], sha256=source["sha256"], success=True)
+    with pytest.raises(ValueError, match="重複"):
+        compare([folder], outcomes=[entry, entry])
+    result, = compare([folder], outcomes=[entry])["groups"]
+    assert result["competition"]["success_lower95"] == pytest.approx(.05)
+
+
 def test_reject_duplicate_mixed_and_damaged_sources(tmp_path):
     folder = capture(tmp_path, "first", b"aaaaaaaa")
     other = capture(tmp_path, "second", b"bbbbbbbb", route="B", fault=True)
