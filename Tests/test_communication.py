@@ -203,7 +203,30 @@ def test_ota_staged_digest_offset_resume_and_reboot(case):
     assert link.writes.count(Op.END) == 1 and link.writes[-1] == Op.END
 
 
-def test_ota_rotates_nonce_per_signed_data_block(monkeypatch):
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_ota_end_never_replayed_by_transport(corrupt):
+    class LostReply(Client):
+        async def write_gatt_char(self, _, part, response):
+            for op, seq, arg, body in self.parser.feed(part):
+                self.packets.append(op)
+                if corrupt:
+                    frame = bytearray(wire.packet(op | 128, seq))
+                    frame[-1] ^= 1
+                    self.notify(None, frame)
+
+    async def check():
+        client = LostReply()
+        link = wire.Link(client)
+        await link.connect()
+        with pytest.raises(TimeoutError, match="結果不明"):
+            await link.call(Op.END, body=bytes(64), timeout=.05)
+        assert client.packets == [Op.END] and link.retries == 0
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("storage_error", [None, Op.START, Op.DATA, Op.END])
+def test_ota_rotates_nonce_per_signed_data_block(monkeypatch, storage_error):
     key = Ed25519PrivateKey.generate()
     monkeypatch.setattr(wire, "private_key", lambda: key)
     public = key.public_key()
@@ -226,6 +249,9 @@ def test_ota_rotates_nonce_per_signed_data_block(monkeypatch):
                         return
                     self.packets.append((op, self.s.challenge))
                     self.s = replace(self.s, challenge=len(self.packets).to_bytes(16, "little"))
+                    if op == storage_error and (op != Op.DATA or arg == 448):
+                        self.notify(None, wire.packet(op | 128, seq, arg=4))
+                        return
                     if op == Op.START:
                         assert body[:-64] == sha256(image).digest()
                         self.s = replace(self.s, flags=self.s.flags | 8)
@@ -241,6 +267,16 @@ def test_ota_rotates_nonce_per_signed_data_block(monkeypatch):
         client = SignedClient()
         link = wire.Link(client)
         await link.connect()
+        if storage_error is not None:
+            with pytest.raises(wire.Rejected, match="保存領域エラー"):
+                await transfer(link, status().board.hex(), image, state)
+            ops = [op for op, _ in client.packets]
+            assert ops[-1] == storage_error and link.retries == 0
+            assert ops.count(Op.START) == 1
+            assert ops.count(Op.END) == int(storage_error == Op.END)
+            if storage_error == Op.DATA:
+                assert ops == [Op.START, Op.DATA, Op.DATA] and client.s.offset == 448
+            return
         assert not await transfer(link, status().board.hex(), image, state)
         assert len({nonce for _, nonce in client.packets}) == len(client.packets)
         with pytest.raises(wire.Rejected, match="署名"):

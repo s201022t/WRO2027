@@ -207,6 +207,10 @@ class Link:
             except Rejected:
                 raise
             except (ValueError, TimeoutError):
+                # END can commit the image and reboot before its reply arrives.
+                # The uploader must reconnect and inspect INFO, never replay END.
+                if op == Op.END:
+                    raise TimeoutError("END の結果不明。再起動後の版を照合してください") from None
                 if attempt < 3:
                     self.retries += 1
                     await asyncio.sleep(0.55)  # MCU discards partial frames after 500 ms.
