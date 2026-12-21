@@ -105,6 +105,17 @@ def test_segment_phases_and_waits_partition_active_span(stride):
     assert accounted == pytest.approx(10*tick)
 
 
+def test_only_final_row_active_is_not_a_zero_second_run():
+    from App.learning.quality import breakdown
+    rows = np.zeros(3, dtype=[(k, float) for k in PROGRAM_FIELDS])
+    rows["us"] = [0, 20000, 40000]
+    rows["phase_flags"] = [0, 0, 1]
+    with pytest.raises(ValueError, match="所要時間"):
+        breakdown(rows)
+    rows["phase_flags"] = [0, 1, 0]
+    assert breakdown(rows)["total_s"] == pytest.approx(.02)
+
+
 def test_no_invented_tail_when_last_sample_is_active():
     from App.learning.quality import breakdown
     rows = np.zeros(3, dtype=[(k, float) for k in PROGRAM_FIELDS])

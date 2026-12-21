@@ -29,6 +29,8 @@ def test_halted_runs_count_as_failures_only(tmp_path):
     assert a["sequences"][0]["segments"][0]["seconds"]["median"] == pytest.approx(.28)
     b, = compare([stopped])["groups"]
     assert b["observed_total_s"] is None and b["failure_rate"] == 1
+    assert b["external_coverage"] is None
+    assert all(group["n"] == 0 for group in b["by_end"].values())
     with pytest.raises(ValueError, match="同一原本"):
         compare([good, other])
 
@@ -73,8 +75,27 @@ def test_external_timing_counts_only_matched_successes(tmp_path):
     assert result["external_minus_observed_s"]["median"] == pytest.approx(-.01)
     assert result["absolute_difference_s"]["median"] == pytest.approx(.01)
     assert result["sources"][1]["observed_s"] is None
+    assert result["sources"][1]["external_minus_observed_s"] is None
+    assert result["sources"][0]["external_minus_observed_s"] == pytest.approx(-.01)
     assert result["observed_total_s"] == group["observed_total_s"]
     assert result["failure_rate"] == .5
+
+
+def test_end_coverage_separates_missing_and_failed_runs():
+    def run(end, elapsed, clock):
+        return dict(failure=None, external_s=clock,
+                    timing=dict(segments=[], total_s=elapsed, end_observed=end))
+
+    result = summarize([run(True, 1., .98), run(False, 1.1, 1.2), run(False, 3., None),
+                        dict(failure="safety", external_s=.5, timing=None)])
+    a, b = result["by_end"]["observed"], result["by_end"]["unobserved"]
+    assert a["external_coverage"] == 1 and a["n"] == 1
+    assert a["external_minus_observed_s"]["median"] == pytest.approx(-.02)
+    assert b["external_coverage"] == .5 and b["missing_external"] == 1
+    assert b["external_minus_observed_s"]["median"] == pytest.approx(.1)
+    assert b["observed_total_s"]["n"] == 2 and b["paired_observed_s"]["median"] == 1.1
+    assert result["external_pairs"] == 2 and result["failure_rate"] == .25
+    assert result["unobserved_ends"] == 2 and result["external_coverage"] == pytest.approx(2/3)
 
 
 def test_invalid_or_unrelated_external_timing(tmp_path):
