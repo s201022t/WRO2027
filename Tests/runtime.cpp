@@ -18,7 +18,7 @@ static void safety() {
     m.latch(ml::Deadline);
     assert(m.cause==ml::EmergencyStop && !m.enter(S::Ready) && !m.enter(S::Calibrating));
 
-    ml::StartLatch input;
+    ml::PressLatch input;
     input.reset(0);
     for (uint32_t t=0;t<1000;++t) assert(!input.read(t,true,true));
     for (uint32_t t=1000;t<1050;++t) assert(!input.read(t,true,false));
@@ -51,6 +51,44 @@ static void safety() {
     ml::DriveGuard guard;
     assert(guard.check(0,100,1,149999)==ml::Good && guard.check(0,100,1,1)==ml::Stalled);
     assert(ml::countDelta(1,0xffffffff)==2 && ml::countDelta(0xffffffff,1)==-2);
+}
+
+static void startButton() {
+    ml::StartLatch button;
+    auto release=[&](uint32_t start) {
+        for (unsigned t=0;t<=50;t+=10) assert(!button.read(start+t,true,false));
+    };
+    auto press=[&](uint32_t start) {
+        for (unsigned t=0;t<35;++t) assert(!button.read(start+t,true,true));
+        assert(button.read(start+35,true,true));
+        for (unsigned t=36;t<100;++t) assert(!button.read(start+t,true,true));
+    };
+    button.reset(0);
+    // Time spent calibrating or held down cannot count as observed release.
+    for (unsigned t=500;t<600;++t) assert(!button.read(t,true,true));
+    for (unsigned t=600;t<650;++t) assert(!button.read(t,true,false));
+    for (unsigned t=650;t<710;++t) assert(!button.read(t,true,true));
+    release(710);
+    press(761);
+
+    // Gaps during release, while armed, or during debounce invalidate the start.
+    for (unsigned gapAt : {20u,50u,60u,84u}) {
+        button.reset(0);
+        for (unsigned t=0;t<=gapAt;++t) assert(!button.read(t,true,t>50));
+        for (unsigned t=gapAt+11;t<160;++t) assert(!button.read(t,true,t>50));
+        release(160);
+        press(211);
+    }
+    release(320);
+    assert(!button.read(371,true,true));
+    assert(!button.read(372,true,false)); // bounce
+    for (unsigned t=373;t<450;++t) assert(!button.read(t,true,true));
+    release(450);
+    assert(!button.read(501,true,true));
+    assert(!button.read(502,false,true));
+    for (unsigned t=503;t<600;++t) assert(!button.read(t,true,true));
+    release(0xffffffd0u);
+    press(3);
 }
 
 static void calibration() {
@@ -118,7 +156,7 @@ static void protocol() {
 }
 
 int main(int argc,char** argv) {
-    safety(); calibration(); queue(); protocol();
+    safety(); startButton(); calibration(); queue(); protocol();
     if (argc==2) {
         // Test the actual compiled C++ layout against the PC decoder.
         ml::Log<ml::ProgramSample,2> log{777,2,0,0,110,1,5,20,{}};

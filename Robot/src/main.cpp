@@ -19,7 +19,7 @@ bool calibrate();
 
 namespace {
 ml::Lifecycle machine;
-ml::StartLatch stopPress;
+ml::PressLatch stopPress;
 ml::Spsc<Row,32> logQueue;
 std::atomic<uint32_t> controlBeat{0},workerBeat{0};
 std::atomic<uint32_t> emergency{0};

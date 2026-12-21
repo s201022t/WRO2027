@@ -74,8 +74,8 @@ struct SoftStop {
     }
 };
 
-// Require an uninterrupted release and a fresh press after every inhibition.
-struct StartLatch {
+// Shared debounce logic. Running stop requests must not be discarded on a gap.
+struct PressLatch {
     bool armed=false, pressing=false;
     uint32_t since=0;
     void reset(uint32_t now) { armed=pressing=false; since=now; }
@@ -93,6 +93,31 @@ struct StartLatch {
             return true;
         }
         return false;
+    }
+};
+// Only the READY start path can wait for a new release after missed polls.
+struct StartLatch {
+    static constexpr uint32_t maxPollGapMs=10;
+    PressLatch press{};
+    uint32_t lastPoll=0;
+    bool needRelease=true;
+    void reset(uint32_t now) {
+        press.reset(now);
+        lastPoll=now;
+        needRelease=true;
+    }
+    bool read(uint32_t now, bool enabled, bool pressed) {
+        if (!enabled || now-lastPoll>maxPollGapMs) reset(now);
+        lastPoll=now;
+        if (!enabled) return false;
+        if (needRelease) {
+            if (pressed) return false;
+            press.reset(now);
+            needRelease=false;
+        }
+        bool fired=press.read(now,true,pressed);
+        if (pressed && !press.armed) needRelease=true;
+        return fired;
     }
 };
 struct DriveGuard {
