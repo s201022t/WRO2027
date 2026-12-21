@@ -224,11 +224,34 @@ class Session:
         self.rollback("中断試験を取り消し、保存済み基準へ復元")
         await self.sync(link)
 
+    def verify_pending(self):
+        """Match the persisted recording to this exact trial before ACK or analysis."""
+        d = self.state
+        require(isinstance(d["base"], str) and Path(d["base"]).name == d["base"],
+                "保存ログ名が不正です")
+        base = self.folder / d["base"]
+        meta = records.verify(base, d["metadata_hash"])
+        require(meta["id"] == d["uid"] and meta["board"] == self.board
+                and meta["firmware"] == d["firmware"] and meta["protocol"] == d["protocol"]
+                and meta["config_sha256"] == config_hash(d["expected"])
+                and meta["trajectory_id"] == sha(encode(d["route"])),
+                "保存ログと試験条件が不一致です")
+        if d["protocol"] == 2:
+            require(meta["boot_id"] == d["boot"] and meta["device_crc32"] == d["log_crc"]
+                    and meta["trial_number"] == len(d["trials"])+1,
+                    "保存ログの起動・CRC・試行順が不一致です")
+            copy = self.folder / "recovered" / base.name
+            if any(copy.with_suffix(ext).exists() for ext in (".bin", ".csv", ".json")):
+                try:
+                    records.verify(copy, d["metadata_hash"])
+                except (OSError, ValueError) as error:
+                    raise ValueError("復旧コピーが不完全か通常受信と不一致です。原本を点検してください") from error
+        return base, meta
+
     def evaluate(self):
         from .learning import process
         d = self.state
-        base = self.folder / d["base"]
-        meta = records.verify(base, d["metadata_hash"])
+        base, meta = self.verify_pending()
         result = process(base, self.models)
         status = result.get("original_status", result["status"])
         metrics = result["metrics"]
@@ -376,9 +399,10 @@ class Session:
                 base, meta = await records.receive(link, s, self.folder, context=self.context())
                 self.checkpoint("ACK", base=base.name, metadata_hash=sha(encode(meta)))
             elif phase == "ACK":
-                records.verify(self.folder / d["base"], d["metadata_hash"])
+                self.verify_pending()
                 if s.uid:
-                    require(s.uid == d["uid"] and s.log_crc == d["log_crc"], "ACK 対象が異なります")
+                    require(s.uid == d["uid"] and s.log_crc == d["log_crc"]
+                            and s.total == d.get("total", s.total), "ACK 対象が異なります")
                     await link.signed(Op.ACK, s.uid, status=s)
                 else:
                     require(s.protocol == 1 or s.acknowledged == d["uid"], "ACK 結果が不明です")

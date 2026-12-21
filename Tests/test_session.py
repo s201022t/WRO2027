@@ -280,6 +280,69 @@ def test_offline_recovery_never_acknowledges_or_advances(tmp_path, monkeypatch, 
     assert before == snapshot() and dev.actions == writes
 
 
+@pytest.mark.parametrize("case", ["resume", "redownload", "lost_ack", "changed_size",
+                                  "missing", ".bin", ".csv", ".json", "after_ack"])
+def test_receive_after_offline_recovery(tmp_path, monkeypatch, case):
+    dev = Device()
+    dev.session = Session(tmp_path, BOARD, "resume")
+    original = records.atomic
+
+    def interrupt(path, raw, **kwargs):
+        if path.suffix == ".bin":
+            raise OSError("PC stopped after final block")
+        original(path, raw, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(records, "atomic", interrupt)
+        with pytest.raises(OSError, match="final block"):
+            asyncio.run(dev.session.sync(dev))
+    recovered = dev.session.recover()
+    assert not dev.actions
+    folder = dev.session.folder
+    if case == "redownload":
+        next(folder.glob("*.part")).write_bytes(b"")
+    if case in (".bin", ".csv", ".json"):
+        with recovered.with_suffix(case).open("ab") as file:
+            file.write(b"x")
+    if case == "missing":
+        recovered.with_suffix(".csv").unlink()
+    if case in ("lost_ack", "after_ack"):
+        dev.drop_after = {Op.ACK}
+    if case == "changed_size":
+        info = dev.info
+        async def changed_size():
+            s = await info()
+            return replace(s, total=s.total+1) if dev.session.state["phase"] == "ACK" else s
+        monkeypatch.setattr(dev, "info", changed_size)
+
+    def resume():
+        dev.session = Session(tmp_path, BOARD, "resume")
+        asyncio.run(dev.session.sync(dev))
+
+    if case in (".bin", ".csv", ".json", "missing", "changed_size"):
+        with pytest.raises(ValueError, match="復旧コピー|ACK 対象"):
+            resume()
+        assert dev.actions == [] and dev.session.state["phase"] == "ACK"
+        if case != "missing":
+            return
+        dev.session.recover()  # Rebuild only the missing file, without ACK.
+        assert not dev.actions
+    if dev.drop_after:
+        with pytest.raises(ConnectionError):
+            resume()
+        if case == "after_ack":
+            recovered.with_suffix(".bin").write_bytes(b"")
+            with pytest.raises(ValueError, match="復旧コピー"):
+                resume()
+            assert dev.actions == [Op.ACK] and not dev.session.state["trials"]
+            return
+    resume()
+    assert dev.session.state["phase"] == "COLLECTED"
+    assert len(dev.session.state["trials"]) == 1 and dev.actions == [Op.ACK]
+    for ext in (".bin", ".csv", ".json"):
+        assert (folder / recovered.name).with_suffix(ext).read_bytes() == recovered.with_suffix(ext).read_bytes()
+
+
 def test_no_wrong_board_or_out_of_range_write(tmp_path):
     dev = Device()
     dev.s = replace(dev.s, board=b"87654321")
