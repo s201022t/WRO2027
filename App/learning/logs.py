@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 from pathlib import Path
-import zlib
 
 import numpy as np
 
@@ -80,26 +80,24 @@ def check_run(meta: dict) -> None:
 
 def read_rows(base: Path, meta: dict) -> np.ndarray:
     check_run(meta)
-    if "sha256" in meta:
-        from ..communication.records import unpack
-        blob = base.with_suffix(".bin").read_bytes()
-        if digest(blob) != meta["sha256"]:
-            raise ValueError("原本ハッシュ不一致")
-        if meta.get("device_crc32") is not None and zlib.crc32(blob) != meta["device_crc32"]:
-            raise ValueError("機体ログ CRC 不一致")
-        header, _ = unpack(blob, meta["id"], meta.get("schema", 1))
-        for k in ("mode", "count", "stride", "miss", "fault", "session", "index"):
-            if k in header and header[k] != meta.get(k):
-                raise ValueError(f"原本と {k} が一致しません")
-    if ("csv_sha256" in meta
-            and digest(base.with_suffix(".csv").read_bytes()) != meta["csv_sha256"]):
+    contents = base.with_suffix(".csv").read_bytes()
+    if "csv_sha256" in meta and digest(contents) != meta["csv_sha256"]:
         raise ValueError("CSV ハッシュ不一致")
     if "config_sha256" in meta:
         from ..communication.wire import pack_settings
         if digest(pack_settings(meta["params"])) != meta["config_sha256"]:
             raise ValueError("設定ハッシュが一致しません")
-    data = np.genfromtxt(base.with_suffix(".csv"), delimiter=",", names=True,
-                         encoding="utf-8-sig", ndmin=1, loose=False)
+    if "sha256" in meta:
+        from ..communication.records import fields, verify_payload
+        rows = verify_payload(meta, base.with_suffix(".bin").read_bytes(), contents)
+        # Use the already decoded binary. Never reopen the CSV after verification.
+        names = fields(meta.get("schema", 1), meta["mode"])
+        data = np.asarray(rows, dtype=[(name, np.float64) for name in names])
+    elif "device_crc32" in meta or "run_uuid" in meta:
+        raise ValueError("取得済みログの原本ハッシュがありません")
+    else:
+        data = np.genfromtxt(io.StringIO(contents.decode("utf-8-sig")), delimiter=",",
+                             names=True, ndmin=1, loose=False)
     required = {"us", "left", "right", "yaw_deg", "rate_dps", "target_l",
                 "target_r", "duty_l_1000", "duty_r_1000", "exec_us",
                 "late_us", "stale_ticks", "imu_read_us",
@@ -156,6 +154,17 @@ def read_rows(base: Path, meta: dict) -> np.ndarray:
     ):
         if data[name].min() < low or data[name].max() > high:
             raise ValueError(f"{name} が範囲外です")
+    if meta["mode"] in (1, 2):
+        for channel in ("duty_l_1000", "duty_r_1000"):
+            duty = data[channel]
+            if np.max(abs(duty)) > 200:
+                raise SafetyViolation("励振出力が20%を超えています")
+            if "index" in meta:
+                index = meta["index"]
+                if type(index) is not int or not 0 <= index < 8:
+                    raise ValueError("AutoFF 試行番号の範囲外です")
+                if np.any(duty * (1 - 2*(index % 2)) < 0):
+                    raise SafetyViolation("AutoFF の励振方向が逆です")
     return data
 
 

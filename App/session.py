@@ -121,18 +121,26 @@ class Session:
             require(plan is None and isinstance(conditions, dict) and conditions,
                     "collect の試験条件は空でない JSON オブジェクトで指定してください")
             contract["conditions"] = conditions
-        self.state = dict(schema=1, contract=contract, phase="IDENTIFY", trials=[],
+        self.state = dict(schema=2, contract=contract, phase="IDENTIFY", trials=[],
                           stage="search" if plan is not None else "collect", reports={})
         if self.path.exists():
             saved = json.loads(self.path.read_bytes())
             require(sha(encode(saved["state"])) == saved["sha256"], "中断情報が破損しています")
             self.state = saved["state"]
-            require(self.state["schema"] == 1 and self.state["contract"] == contract,
+            require(self.state.get("schema") == 2 and
+                    (self.state.get("phase") in TERMINAL or
+                     {"nonce", "acknowledged", "initial_calibration"} <= self.state.keys()),
+                    "旧版または不完全な中断情報です。機体を点検し新しい試験名を使用してください")
+            require(self.state["contract"] == contract,
                     "別の試験条件または版です。同じ条件で再開してください")
 
     def checkpoint(self, phase, **changes):
-        self.state.update(phase=phase, **changes)
-        records.write_json(self.path, dict(state=self.state, sha256=sha(encode(self.state))))
+        pending = dict(self.state, phase=phase, **changes)
+        if phase in TERMINAL:
+            pending.pop("nonce", None)
+        records.write_json(self.path, dict(state=pending, sha256=sha(encode(pending))))
+        self.state.clear()
+        self.state.update(pending)
         if phase == "WAIT_LOCAL_START":
             print(f"{self.profile} {self.state['stage']} {self.state['role']} "
                   f"#{len(self.state['trials'])+1} 設定照合済み。安全確認後に物理ボタンで開始",
@@ -145,6 +153,7 @@ class Session:
         self.checkpoint("WAIT_LOCAL_START", firmware=status.firmware, protocol=status.protocol,
                         boot=status.boot.hex(), generation=status.generation,
                         stored_crc=status.stored_crc, baseline=params, expected=params,
+                        acknowledged=status.acknowledged, nonce=status.challenge.hex(),
                         route=[status.selected, status.distance, status.angle, status.duration],
                         role="baseline", started_at=now(), initial_calibration=calibration)
 
@@ -164,6 +173,7 @@ class Session:
     def context(self):
         d = self.state
         ctx = dict(profile=self.profile + "-" + d["stage"], stage=d["stage"], role=d["role"],
+                   trial_number=len(d["trials"])+1,
                    params=d["expected"], config_sha256=config_hash(d["expected"]),
                    received_at=d["received_at"], conditions=(self.plan or d["contract"]).get("conditions", {}),
                    diagnostics=d["diagnostics"], calibration_id=d["diagnostics"].get("calibration_version"),
@@ -189,6 +199,29 @@ class Session:
     def rollback(self, reason):
         self.state["reason"] = reason
         self.apply(self.state["baseline"], "baseline", restore=True)
+
+    async def restore(self, link):
+        """Cancel a pending experiment without ever installing a trial candidate."""
+        d = self.state
+        require(self.plan is not None and d["phase"] not in TERMINAL | {"IDENTIFY", "CHECK_SAVE"},
+                "復元可能な中断試験がありません")
+        s = await link.info()
+        self.identity(s)
+        require(s.ready and not s.uid and s.boot.hex() == d["boot"]
+                and s.generation == d["generation"] and s.stored_crc == crc(d["baseline"])
+                and self.plan["config_sha256"] == config_hash(d["baseline"]),
+                "保留ログ、電源、保存設定、または機体状態が変化しています")
+        active = await link.settings()
+        known = [d["expected"], d["baseline"]]
+        if d["phase"] in ("SET", "READBACK"):
+            known.append(d["target"])
+        require(active in known, "別の設定が適用されています。復元中止")
+        require(s.acknowledged == d["acknowledged"] or
+                (d["phase"] in ("ACK", "EVALUATE") and s.acknowledged == d["uid"]),
+                "別の走行を検出しました。復元中止")
+        d.update(expected=active, acknowledged=s.acknowledged, nonce=s.challenge.hex())
+        self.rollback("中断試験を取り消し、保存済み基準へ復元")
+        await self.sync(link)
 
     def evaluate(self):
         from .learning import process
@@ -282,6 +315,11 @@ class Session:
                 diag = await link.diagnostics() if s.protocol == 2 else {}
                 self.start(s, current, diag.get("calibration_version"))
                 continue
+            # A physical trial can finish while the PC is disconnected. Never
+            # attribute another operator's completion to our pending write.
+            if self.plan is not None and phase not in ("ACK", "EVALUATE") and not s.uid:
+                if s.boot.hex() == d["boot"]:
+                    require(s.acknowledged == d["acknowledged"], "別の走行が ACK されました")
             if phase in ("SAVE", "CHECK_SAVE"):
                 require(not s.uid and current == d["selected"] and current == d["expected"],
                         "保存前の設定が一致しません")
@@ -295,6 +333,8 @@ class Session:
                         self.rollback("保存前に校正が変更されました")
                         continue
                     require(s.flags & Flag.PROVED, "採用予定設定での正常走行が必要です")
+                    require(s.challenge.hex() == d["nonce"], "保存前に別の操作を検出しました")
+                    verify_trials(d, self.folder)
                     await link.signed(Op.SAVE, status=s)
                     self.checkpoint("CHECK_SAVE")
                 continue
@@ -306,15 +346,20 @@ class Session:
                     self.rollback("設定前後に校正が変更されました")
                     continue
                 if current == d["target"]:
-                    self.checkpoint("RESTORED" if d["restore"] else "WAIT_LOCAL_START", expected=current)
+                    self.checkpoint("RESTORED" if d["restore"] else "WAIT_LOCAL_START", expected=current,
+                                    nonce=s.challenge.hex())
                 else:
                     require(phase == "SET" and current == d["expected"], "設定読戻し不一致。点検してください")
+                    require(d["restore"] or s.challenge.hex() == d["nonce"],
+                            "設定送信前に別の操作を検出しました")
                     await link.signed(Op.SET, body=pack_settings(d["target"]), status=s)
                     self.checkpoint("READBACK")
                 continue
             require(current == d["expected"], "想定外の設定変更です。点検してください")
             if phase == "WAIT_LOCAL_START":
                 diag = await link.diagnostics() if s.protocol == 2 else {}
+                if self.plan is not None and diag["calibration_version"] == d["initial_calibration"]:
+                    require(s.challenge.hex() == d["nonce"], "待機中に別の操作を検出しました")
                 if not s.uid:
                     require(s.ready, "開始できません。機体状態を確認してください")
                     if self.plan is not None and diag["calibration_version"] != d["initial_calibration"]:
@@ -336,6 +381,9 @@ class Session:
                     require(s.protocol == 1 or s.acknowledged == d["uid"], "ACK 結果が不明です")
                 self.checkpoint("EVALUATE")
             elif phase == "EVALUATE":
+                require(not s.uid and (s.protocol == 1 or s.acknowledged == d["uid"]),
+                        "ACK 結果が不明または別の走行を検出しました")
+                d.update(acknowledged=s.acknowledged, nonce=s.challenge.hex())
                 self.evaluate()
             else:
                 raise ValueError("中断状態が不明です")
@@ -343,7 +391,7 @@ class Session:
     def finish(self):
         d = self.state
         if self.plan is not None:
-            report = encode(d)
+            report = encode({k: v for k, v in d.items() if k != "nonce"})
             version = sha(report)[:20]
             dest = self.root / "artifacts" / "models" / version
             dest.mkdir(parents=True, exist_ok=True)
@@ -359,26 +407,16 @@ class Session:
         return 2 if d["phase"] == "HALTED" else 0
 
 
-def verify_report(directory, board, logs=None):
-    """Verify portable evidence offline. No BLE discovery, model fitting or writes."""
+def verify_trials(d, logs):
+    """Apply identical evidence checks before SAVE and during offline replay."""
     from .learning import compare
     from .learning.logs import read_rows
     from .learning.quality import internal, passes, tolerances
 
-    directory = Path(directory)
-    manifest = json.loads((directory / "manifest.json").read_bytes())
-    raw = (directory / "evaluation.json").read_bytes()
-    digest = sha(raw)
-    require(digest == manifest["evaluation_sha256"] and digest[:20] == manifest["version"]
-            and directory.name == manifest["version"], "評価ハッシュまたは版が不一致です")
-    d = json.loads(raw)
+    board = d["contract"]["board"]
     plan = d["contract"]["plan"]
-    require(board == d["contract"]["board"] == manifest["board"] and
-            manifest["firmware"] == d["firmware"] == plan["firmware"]
-            and manifest["plan"] == plan and d["phase"] == manifest["status"] in TERMINAL
-            and manifest["parent"] == config_hash(d["baseline"]) == plan["config_sha256"],
-            "機体・設定・試験条件が一致しません")
     trials = d["trials"]
+    promoted = d["phase"] in ("SAVED", "SAVE")
     require(len({r["run"] for r in trials}) == len(trials), "走行重複")
     recomputed = 0
     if logs is not None:
@@ -389,10 +427,18 @@ def verify_report(directory, board, logs=None):
             meta = json.loads(path.read_bytes())
             require(meta["run_uuid"] not in sources, "原本の走行 ID が重複しています")
             sources[meta["run_uuid"]] = path.with_suffix("")
-        for r in trials:
+        for ordinal, r in enumerate(trials, 1):
             require(r["run"] in sources, "対応する原本がありません")
             base = sources[r["run"]]
             meta = records.verify(base, r["meta_sha256"])
+            if promoted:
+                require(meta.get("trial_number") == ordinal and meta["calibration_id"] == d["initial_calibration"]
+                        and meta["mode"] == TRACK and meta["schema"] == d["protocol"]
+                        and meta["profile"] == d["contract"]["profile"] + "-" + r["stage"]
+                        and meta["trajectory_id"] == sha(encode(d["route"]))
+                        and [meta["mode"], meta["target_mm"], meta["target_deg"],
+                             meta["duration_s"]] == d["route"],
+                        "校正・軌道・試験条件が変更されています")
             require(meta["sha256"] == r["sha256"] and meta["board"] == board
                     and meta["firmware"] == d["firmware"] and meta["boot_id"] == d["boot"]
                     and meta["conditions"] == plan["conditions"] and meta["stage"] == r["stage"]
@@ -407,15 +453,18 @@ def verify_report(directory, board, logs=None):
                     if numeric(v) else v == expected[k] for k, v in actual.items()),
                     "原本から走行指標を再現できません")
                 recomputed += 1
-    if d["phase"] == "SAVED":
-        require(plan["save"] and manifest["adopted"] == d["expected"] == d["selected"] and
-                d["saved_generation"] == d["generation"]+1, "採用情報不一致")
+    if promoted:
         search = trials[:-20]
         caps = tolerances(plan["limits"])
+        gains = {name: d["selected"][name] for name in plan["tune"]["bounds"]}
+        require(plan["save"] and plan["config_sha256"] == config_hash(d["baseline"])
+                and d["expected"] == d["selected"] == candidate(plan, d["baseline"], gains),
+                "保存対象の条件が一致しません")
         require(6 <= len(search) <= plan["tune"]["budget"] and
                 [r["stage"] for r in trials] == ["search"]*len(search)+["validation"]*10+["final"]*10
-                and all(r["role"] == "baseline" and r["config_sha256"] == manifest["parent"]
+                and all(r["role"] == "baseline" and r["config_sha256"] == config_hash(d["baseline"])
                         for r in search[:5])
+                and all(r["role"] == "probe" for r in search[5:])
                 and any(r["role"] == "probe" and r["config_sha256"] == config_hash(d["selected"])
                         for r in search[5:]), "探索試験の基準または候補が不一致です")
         require(len({r["internal"]["run_id"] for r in trials}) == len(trials)
@@ -429,10 +478,32 @@ def verify_report(directory, board, logs=None):
             pairs = [(a["internal"], b["internal"]) for a, b in zip(group[::2], group[1::2])]
             report = compare(pairs, plan["limits"], final=stage == "final")
             require(report["pass_gate"] and report == d["reports"][stage], "採否判定を再現できません")
+    return recomputed
+
+
+def verify_report(directory, board, logs=None):
+    """Verify portable evidence offline. No BLE discovery, model fitting or writes."""
+    directory = Path(directory)
+    manifest = json.loads((directory / "manifest.json").read_bytes())
+    raw = (directory / "evaluation.json").read_bytes()
+    digest = sha(raw)
+    require(digest == manifest["evaluation_sha256"] and digest[:20] == manifest["version"]
+            and directory.name == manifest["version"], "評価ハッシュまたは版が不一致です")
+    d = json.loads(raw)
+    plan = d["contract"]["plan"]
+    require(board == d["contract"]["board"] == manifest["board"] and
+            manifest["firmware"] == d["firmware"] == plan["firmware"]
+            and manifest["plan"] == plan and d["phase"] == manifest["status"] in TERMINAL
+            and manifest["parent"] == config_hash(d["baseline"]) == plan["config_sha256"],
+            "機体・設定・試験条件が一致しません")
+    recomputed = verify_trials(d, logs)
+    if d["phase"] == "SAVED":
+        require(plan["save"] and manifest["adopted"] == d["expected"] == d["selected"] and
+                d["saved_generation"] == d["generation"]+1, "採用情報不一致")
     else:
         require(manifest["adopted"] is None, "未採用設定が採用扱いです")
     return {"status": d["phase"], "version": manifest["version"], "board": board,
-            "firmware": d["firmware"], "runs": len(trials), "raw_verified": logs is not None,
+            "firmware": d["firmware"], "runs": len(d["trials"]), "raw_verified": logs is not None,
             "recomputed_runs": recomputed}
 
 
@@ -453,19 +524,26 @@ async def run(args):
         return 0
     require(re.fullmatch("[0-9a-f]{16}", args.board), "board は16桁の16進数です")
     with owner(wire.ROOT / "Logs" / args.board):
-        plan = json.loads(args.plan.read_text("utf-8-sig")) if args.action == "tune" else None
-        require(args.action != "tune" or isinstance(plan, dict), "plan が必要です")
+        planned = args.action in ("tune", "restore")
+        plan = json.loads(args.plan.read_text("utf-8-sig")) if planned else None
+        require(not planned or isinstance(plan, dict), "plan が必要です")
         source = getattr(args, "conditions", None)
         conditions = json.loads(source.read_text("utf-8-sig")) if source else None
         require(not source or conditions is not None, "試験条件が空です")
         session = Session(wire.ROOT, args.board, args.profile, plan=plan, runs=getattr(args, "runs", 1),
                           conditions=conditions)
+        if args.action == "restore":
+            require(session.state["phase"] not in TERMINAL - {"RESTORED"},
+                    "終了した試験は復元対象外です")
         for retry in range(6):
             if session.state["phase"] in TERMINAL:
                 break
             try:
                 async with wire.connect(args.address) as link:
-                    await session.sync(link)
+                    if args.action == "restore":
+                        await session.restore(link)
+                    else:
+                        await session.sync(link)
             except (ConnectionError, TimeoutError) as exc:
                 if retry == 5:
                     raise
@@ -481,13 +559,13 @@ def main():
     verify.add_argument("directory", type=Path)
     verify.add_argument("--board", required=True, type=str.lower)
     verify.add_argument("--logs", type=Path, help="対応する走行原本フォルダ")
-    for action in ("inspect", "collect", "tune"):
+    for action in ("inspect", "collect", "tune", "restore"):
         cmd = actions.add_parser(action)
         cmd.add_argument("--address", default="")
         if action != "inspect":
             cmd.add_argument("--board", required=True, type=str.lower)
             cmd.add_argument("--profile", required=True)
-        if action == "tune":
+        if action in ("tune", "restore"):
             cmd.add_argument("--plan", type=Path, required=True)
         elif action == "collect":
             cmd.add_argument("--runs", type=int, default=1, choices=range(1, 301), metavar="N")

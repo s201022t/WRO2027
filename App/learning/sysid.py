@@ -12,11 +12,24 @@ from scipy.stats import t as student
 from .logs import stats, trace
 
 
+def amplitude(data, side):
+    """Peak applied duty, including samples clipped from derivative windows."""
+    return float(np.max(abs(data["duty_" + side[0] + "_1000"]))) / 1000
+
+
 def samples(data, meta, side, window=31, *, include_lags=False):
     index = meta["index"]
     if type(index) is not int or not 0 <= index < 8 or meta["mode"] != 1 + index % 4 // 2:
         raise ValueError("AutoFF の種別・試行順が不正です")
     sign = 1 - 2 * (index % 2)
+    raw = sign * data["duty_" + side[0] + "_1000"]
+    on = np.flatnonzero(raw > 5)
+    if len(on) < 50 or np.any(np.diff(on) != 1):
+        raise ValueError("AutoFF の励振が短すぎるか途中で途切れています")
+    if meta["mode"] == 2 and np.ptp(raw[on]) > 2:
+        raise ValueError("Step の原本出力が一定でありません")
+    if meta["mode"] == 1 and np.any(np.diff(raw[on]) < -1):
+        raise ValueError("Ramp の原本出力が単調増加していません")
     scale = meta["params"]["mm" + side[0].upper()]
     v, a, _, u = trace(data, side, scale, window)
     # A central difference window straddling a step sees both off/on samples.
@@ -233,8 +246,8 @@ def identify(logs):
     info, proposal, reasons = {}, {}, []
     for side in ("left", "right"):
         runs = [samples(data, m, side) for m, data in logs]
-        for (_, y1), (_, y2) in zip(runs[:4], runs[4:]):
-            if abs(max(abs(y2)) - .9 * max(abs(y1))) > .004:
+        for (_, first), (_, second) in zip(logs[:4], logs[4:]):
+            if abs(amplitude(second, side) - .9 * amplitude(first, side)) > .004:
                 raise ValueError("AutoFF の検証時振幅が学習時の 90% と一致しません")
         coef, report = _physical(*_stack(runs[:4]))
         report.update(_diagnostics(runs[:4], coef, logs[:4], side))

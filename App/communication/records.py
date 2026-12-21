@@ -83,6 +83,8 @@ def unpack(blob, uid, protocol=None):
     meta = dict(zip(HEADER, struct.unpack_from("<8I", blob)))
     code = meta["mode"]
     if code & 0x80000000:
+        if code & 0x80 or (code & 15) not in (1, 2):
+            raise ValueError("AutoFF のモードまたは予約ビットが不正です")
         meta.update(session=(code >> 8) & 0x7fffff, index=(code >> 4) & 7, mode=code & 15)
     if protocol is None:
         protocol = 1 if len(blob) == 32 + ROW.size*meta["count"] else 2
@@ -98,13 +100,48 @@ def unpack(blob, uid, protocol=None):
     if any(not all(map(math.isfinite, row)) or row[15] > 2 or
            max(abs(row[7]), abs(row[8])) > 1000 for row in rows):
         anomalies.append("異常サンプル")
-    if any(not 400*meta["stride"] <= b[0]-a[0] <= 1600*meta["stride"]
-           for a, b in zip(rows, rows[1:])):
+    period = 1000*meta["stride"]
+    if (any(abs(b[0]-a[0]-period) > 600 for a, b in zip(rows, rows[1:]))
+            or any(abs(row[0]-rows[0][0]-i*period) >= 1000 for i, row in enumerate(rows))):
         anomalies.append("時刻・欠測異常")
     if meta["miss"] or meta["fault"]:
         anomalies.append("周期超過または機体異常")
     meta.update(schema=protocol, anomalies=anomalies, sha256=sha(blob))
     return meta, rows
+
+
+def fields(schema, mode):
+    if schema == 1:
+        return FIELDS
+    return PROGRAM_FIELDS if mode == 5 else FIELDS_V2
+
+
+def csv_bytes(rows, schema, mode):
+    """One canonical export for acquisition, replay and verification."""
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(fields(schema, mode))
+    writer.writerows(rows)
+    return output.getvalue().encode("ascii")
+
+
+def verify_payload(meta, blob, contents):
+    """Bind the analyzed CSV and metadata to the exact same device recording."""
+    schema = meta.get("schema", 1)
+    if meta.get("protocol", schema) != schema:
+        raise ValueError("通信版とログ版の不一致")
+    if meta.get("device_crc32") is not None or schema == 2:
+        if zlib.crc32(blob) != meta.get("device_crc32"):
+            raise ValueError("機体ログ CRC 不一致")
+    header, rows = unpack(blob, meta["id"], schema)
+    if header["sha256"] != meta["sha256"]:
+        raise ValueError("原本ハッシュ不一致")
+    for key in (*HEADER, "session", "index"):
+        if header.get(key) != meta.get(key):
+            raise ValueError(f"原本と {key} が一致しません")
+    if csv_bytes(rows, schema, header["mode"]) != contents:
+        raise ValueError("原本と CSV の内容が一致しません")
+    return rows
 
 
 def run_base(folder, s):
@@ -145,9 +182,10 @@ async def download(link, s, partial, progress):
 def verify(base, metadata_hash):
     raw = base.with_suffix(".json").read_bytes()
     meta = json.loads(raw)
-    if (sha(raw) != metadata_hash or sha(base.with_suffix(".bin").read_bytes()) != meta["sha256"]
-            or sha(base.with_suffix(".csv").read_bytes()) != meta["csv_sha256"]):
+    contents = base.with_suffix(".csv").read_bytes()
+    if sha(raw) != metadata_hash or sha(contents) != meta["csv_sha256"]:
         raise ValueError("保存ログの破損または変更を検出しました")
+    verify_payload(meta, base.with_suffix(".bin").read_bytes(), contents)
     return meta
 
 
@@ -165,13 +203,10 @@ async def receive(link, s, folder, progress=lambda x: None, *, context=None):
     else:
         blob = await download(link, s, partial, progress)
     meta, rows = unpack(blob, s.uid, s.protocol)
-    if meta["mode"] not in ((1, 2) if s.selected == 4 else (s.selected,)):
+    if (meta["mode"] not in ((1, 2) if s.selected == 4 else (s.selected,))
+            or (s.selected == 4) != ("session" in meta)):
         raise ValueError("走行モード不一致")
-    output = io.StringIO(newline="")
-    writer = csv.writer(output)
-    writer.writerow(FIELDS if s.protocol == 1 else PROGRAM_FIELDS if s.selected == 5 else FIELDS_V2)
-    writer.writerows(rows)
-    contents = output.getvalue().encode("ascii")
+    contents = csv_bytes(rows, s.protocol, meta["mode"])
     meta = dict(context or {}) | meta
     if meta.get("diagnostics", {}).get("log_drops"):
         meta["anomalies"].append("機体ログ欠落")
