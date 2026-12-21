@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter, defaultdict
 import json
+import math
 import os
 from pathlib import Path
 
@@ -44,13 +45,28 @@ def summarize(runs):
                 wait_to_next_s=distribution([t["joins"][i]["between_s"] for t in times])
                 if i+1 < len(path) else None))
         paths.append(dict(n=len(times), segments=segments))
+    paired = [r for r in runs if r.get("external_s") is not None and not r["failure"]]
+    differences = [r["external_s"]-r["timing"]["total_s"] for r in paired]
     return dict(trials=len(runs), failures=dict(failures), failure_rate=sum(failures.values())/len(runs),
+                external_pairs=len(paired), missing_external=len(valid)-len(paired),
+                external_s=distribution([r["external_s"] for r in paired]),
+                external_minus_observed_s=distribution(differences),
+                absolute_difference_s=distribution([abs(x) for x in differences]),
                 observed_total_s=distribution([t["total_s"] for t in valid]),
                 unobserved_ends=sum(not t["end_observed"] for t in valid), sequences=paths,
                 sources=[{k: v for k, v in r.items() if k != "timing"} for r in runs])
 
 
-def compare(folders):
+def compare(folders, timing=None):
+    measurements = {}
+    if timing is not None:
+        require(isinstance(timing, list) and timing, "外部計時は空でない配列で指定してください")
+        for entry in timing:
+            seconds = entry["seconds"]
+            require(type(seconds) in (int, float) and math.isfinite(seconds) and seconds > 0,
+                    "外部計時の秒数が不正です")
+            require(entry["run"] not in measurements, "外部計時の走行 ID 重複")
+            measurements[entry["run"]] = entry
     groups = defaultdict(list)
     seen = set()
     recordings = set()
@@ -74,12 +90,16 @@ def compare(folders):
             require(uid not in files, "走行 ID 重複")
             files[uid] = path.with_suffix("")
         require(len(files) == len(state["trials"]), "原本と試験数が不一致です")
-        for trial in state["trials"]:
+        for ordinal, trial in enumerate(state["trials"], 1):
             uid = trial["run"]
             require(uid in files and uid not in seen, "原本がないか走行 ID が重複しています")
             seen.add(uid)
             base = files[uid]
             meta = records.verify(base, trial["meta_sha256"])
+            require(meta["profile"] == contract["profile"] + "-collect"
+                    and (state["schema"] == 1 or meta.get("trial_number") == ordinal)
+                    and meta["calibration_id"] == meta["diagnostics"]["calibration_version"]
+                    == state["initial_calibration"], "試行順または校正が一致しません")
             require(meta["sha256"] not in recordings, "同一原本の重複です")
             recordings.add(meta["sha256"])
             route = [meta[k] for k in ("mode", "target_mm", "target_deg", "duration_s")]
@@ -101,9 +121,17 @@ def compare(folders):
                 failure = "safety"
             elif meta["anomalies"] or trial["status"] == "rejected":
                 failure = failure or "data"
-            timing = None if failure else breakdown(read_rows(base, meta))
+            observed = None if failure else breakdown(read_rows(base, meta))
+            measurement = measurements.pop(uid, None)
+            if measurement is not None:
+                require(measurement["sha256"] == meta["sha256"], "外部計時と原本が不一致です")
+            external = measurement["seconds"] if measurement is not None else None
             groups[meta["firmware"], meta["config_sha256"]].append(
-                dict(run=uid, sha256=meta["sha256"], failure=failure, fault=meta["fault"], timing=timing))
+                dict(run=uid, sha256=meta["sha256"], failure=failure, fault=meta["fault"],
+                     timing=observed, external_s=external,
+                     observed_s=observed["total_s"] if observed else None,
+                     end_observed=observed["end_observed"] if observed else None))
+    require(not measurements, "対象外の走行の外部計時があります")
     require(groups, "走行記録がありません")
     return dict(context=common, groups=[dict(firmware=fw, config_sha256=cfg, **summarize(runs))
                                         for (fw, cfg), runs in groups.items()])
@@ -112,9 +140,12 @@ def compare(folders):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folders", nargs="+", type=Path)
+    parser.add_argument("--timing", type=Path, help="同じ動作を外部計時した JSON 配列")
     args = parser.parse_args()
     try:
-        print(records.encode(compare(args.folders)).decode(), end="")
+        timing = json.loads(args.timing.read_text("utf-8-sig")) if args.timing else None
+        require(not args.timing or timing is not None, "外部計時が空です")
+        print(records.encode(compare(args.folders, timing)).decode(), end="")
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         parser.exit(2, f"比較中止 {error}\n")
 

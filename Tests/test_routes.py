@@ -1,5 +1,6 @@
 """Offline comparisons using the collect flow and analytic records."""
 import asyncio
+import json
 from dataclasses import replace
 
 import pytest
@@ -57,3 +58,47 @@ def test_wait_distribution_and_different_segment_sequences():
     assert stats["median"] == pytest.approx(.2) and stats["std"] == pytest.approx(.1)
     assert stats["p95"] == pytest.approx(.29)
     assert b["segments"][0]["wait_to_next_s"] is None
+
+
+def test_external_timing_counts_only_matched_successes(tmp_path):
+    good = capture(tmp_path, "good", b"aaaaaaaa")
+    stopped = capture(tmp_path, "stopped", b"bbbbbbbb", fault=True)
+    folders = [good, stopped]
+    group, = compare(folders)["groups"]
+    assert group["external_s"] is None and group["missing_external"] == 1
+    entries = [dict(run=s["run"], sha256=s["sha256"], seconds=t)
+               for s, t in zip(group["sources"], [.27, .1])]
+    result, = compare(folders, entries)["groups"]
+    assert result["external_pairs"] == 1 and result["missing_external"] == 0
+    assert result["external_minus_observed_s"]["median"] == pytest.approx(-.01)
+    assert result["absolute_difference_s"]["median"] == pytest.approx(.01)
+    assert result["sources"][1]["observed_s"] is None
+    assert result["observed_total_s"] == group["observed_total_s"]
+    assert result["failure_rate"] == .5
+
+
+def test_invalid_or_unrelated_external_timing(tmp_path):
+    folder = capture(tmp_path, "good", b"aaaaaaaa")
+    source = compare([folder])["groups"][0]["sources"][0]
+    entry = dict(run=source["run"], sha256=source["sha256"], seconds=.31)
+    for changes in ({"sha256": "bad"}, {"run": "other"}, {"seconds": True},
+                    {"seconds": 0}, {"seconds": float("nan")}, {"seconds": -1}):
+        with pytest.raises(ValueError):
+            compare([folder], [entry | changes])
+    with pytest.raises(ValueError, match="重複"):
+        compare([folder], [entry, entry])
+
+
+@pytest.mark.parametrize("field", ["initial_calibration", "profile"])
+def test_check_collect_calibration_and_profile(tmp_path, field):
+    from App.communication import records
+    folder = capture(tmp_path, "good", b"aaaaaaaa")
+    path = folder / "checkpoint.json"
+    state = json.loads(path.read_bytes())["state"]
+    if field == "profile":
+        state["contract"]["profile"] = "different"
+    else:
+        state[field] += 1
+    records.write_json(path, dict(state=state, sha256=records.sha(records.encode(state))))
+    with pytest.raises(ValueError, match="校正"):
+        compare([folder])
