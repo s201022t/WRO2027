@@ -4,7 +4,8 @@
 
 ## 再開点
 
-- 現在は codex/route-evidence。基点は 2c5cece（PR #5 のマージ）。最新コミットは git log -1 で確認する。App.routes に外部計時の任意照合と試行順・校正版・profile の照合を追加した。利用方法は README の「外部計時との照合」を参照。次は実機で同じ区間を外部計時し、end_observed 別に差と欠測件数を確認する。実測未検証。
+- 現在は codex/timing-coverage。基点は 9a66223（[PR #6](https://github.com/s201022t/WRO2027/pull/6) マージ済み）。最新 HEAD は git log -1 で確認。App.routes の by_end で終端観測別の比較と欠測率の確認が可能。最終行だけ動作中の原本は所要時間の評価を拒否する。次は実機で外部計時を記録し、両群の標本数・差・外れ値を照合する。実測未検証。
+- 前回は codex/route-evidence。基点は 2c5cece（PR #5 のマージ）。最新コミットは git log -1 で確認する。App.routes に外部計時の任意照合と試行順・校正版・profile の照合を追加した。利用方法は README の「外部計時との照合」を参照。次は実機で同じ区間を外部計時し、end_observed 別に差と欠測件数を確認する。実測未検証。
 - 前回のブランチは codex/route-analysis。基点は 53c480c。[PR #4](https://github.com/s201022t/WRO2027/pull/4) は 2026-12-21 にマージ済み。[PR #5](https://github.com/s201022t/WRO2027/pull/5) の初回コミットは e91428e。続く変更で App.routes と Tests/test_routes.py を追加。最新の HEAD は git log -1 で確認。区間別の時間・動作間の待ちと観測限界を新規解析に追加。既存の解析キャッシュは変更しない。同一コースの複数走行で区間ごとのばらつきと失敗率を比較できる。次は実測の終端と記録の差を外部計時で照合する。実ログなし。
 - 前回のブランチは codex/ota-recovery。基点は fd036bd（PR #3 のマージ）。PR #3 は2026-12-21にマージ済みで、最終 f40a6b4 の CI は全4ジョブ成功。[PR #4](https://github.com/s201022t/WRO2027/pull/4) の初回コミットは 56d8f96。続く修正で wire.py の END 再送を禁止し、保存エラーを各段階で模擬した。最新の HEAD は git log -1 で確認。通信切断と起動変更を区別し、更新終了後は新しい起動 ID を要求する。実 OTA は未検証。次は実機の保存容量不足と USB 復旧を確認する。模擬試験は PC がエラー応答時に書き込みを止める範囲。
 - 以前のブランチは codex/offline-validation。開始時 HEAD は 767f777（origin/main）。16a07eb と 4d724dc は [PR #2](https://github.com/s201022t/WRO2027/pull/2) でマージ済み。Linux の Qt 依存不足を修正後、同 PR の CI は全件合格。
@@ -34,7 +35,7 @@ python -m App.session --help
 git diff --check
 ```
 
-最新のローカル試験は129件一括合格（32.18秒）。以下は過去の試験履歴。前回は Python 123件成功。制限環境で Zig が Unexpected で終了し、ホスト C++ 2件は単独再実行で合格。以下は前回の102件の試験履歴。比較ツールの旧形式限定と評価時の未定義 np を修正。Windows 子プロセス異常後の再実行で Python 100件が合格。Zig がメモリ不足で失敗したホスト2件は python -m pytest -q Tests/test_firmware.py で別途合格（.cache/cpp.log）。模擬26走の原本からの全指標再計算と報告値の不一致検出も確認。ビルドは3構成成功。Robot は未登録鍵の Passive、Bridge は xiao。ローカルの .cache 内に host.log、recheck-motion2350.log、recheck-single.log、recheck-xiao.log がある。ビルド ID は Robot/identity.py によるソース・フラグ由来の値。ファームウェアの真正性や性能の証拠には使わない。
+最新のローカル試験は131件一括合格（30.70秒）。今回の失敗なし。以下は過去の試験履歴。前回は Python 123件成功。制限環境で Zig が Unexpected で終了し、ホスト C++ 2件は単独再実行で合格。以下は前回の102件の試験履歴。比較ツールの旧形式限定と評価時の未定義 np を修正。Windows 子プロセス異常後の再実行で Python 100件が合格。Zig がメモリ不足で失敗したホスト2件は python -m pytest -q Tests/test_firmware.py で別途合格（.cache/cpp.log）。模擬26走の原本からの全指標再計算と報告値の不一致検出も確認。ビルドは3構成成功。Robot は未登録鍵の Passive、Bridge は xiao。ローカルの .cache 内に host.log、recheck-motion2350.log、recheck-single.log、recheck-xiao.log がある。ビルド ID は Robot/identity.py によるソース・フラグ由来の値。ファームウェアの真正性や性能の証拠には使わない。
 
 |環境|静的 RAM 使用 B|Flash 使用 B|生成物またはビルド ID|
 |---|---:|---:|---|

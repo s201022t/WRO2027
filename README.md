@@ -129,6 +129,10 @@ COLLECTED と HALTED の記録を読み、原本・CSV と checkpoint を照合�
 
 正常走行のうち照合できた件数を external_pairs、未測定件数を missing_external に示す。external_minus_observed_s は外部秒数からログの観測秒数を引いた差、absolute_difference_s はその絶対値の分布。失敗走行は時間比較から外し、失敗率には含める。差には計時方法や記録周期による誤差も含まれる。ログの末尾を自動補正したり、学習や採用に流用したりしない。
 
+`by_end.observed` は最後の動作後に待機行を記録した走行、`by_end.unobserved` は最終行も動作中だった走行を集計する。機械的な停止を証明する区分ではない。最終行だけが動作中で計測区間がないログは、所要時間を0秒にせず評価を拒否する。
+
+各区分で `external_coverage` は外部計時のある正常走行の割合。正常走行がなければ null、正常走行があって計時がなければ0。外部時間と同じ走行だけのログ時間は `paired_observed_s` で確認する。個別の差は `sources` 内の `external_minus_observed_s` にあり、未測定や失敗の場合は null になる。
+
 ### 単コア・デュアルコアと物理 FF の比較
 
 単コアとデュアルコアを別々の profile で collect し、同じ空でない `--conditions conditions.json` を指定する。次のコマンドは無線通信を行わない。

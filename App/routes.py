@@ -24,12 +24,27 @@ def distribution(values):
                 maximum=float(max(values)), std=float(np.std(values)))
 
 
+def timing_summary(valid):
+    """Compare like-for-like pairs without imputing absent clocks or missing tails."""
+    paired = [r for r in valid if r.get("external_s") is not None]
+    observed = [r["timing"]["total_s"] for r in paired]
+    external = [r["external_s"] for r in paired]
+    differences = [x-y for x, y in zip(external, observed)]
+    return dict(external_pairs=len(paired), missing_external=len(valid)-len(paired),
+                external_coverage=len(paired)/len(valid) if valid else None,
+                paired_observed_s=distribution(observed), external_s=distribution(external),
+                external_minus_observed_s=distribution(differences),
+                absolute_difference_s=distribution([abs(x) for x in differences]),
+                observed_total_s=distribution([r["timing"]["total_s"] for r in valid]))
+
+
 def summarize(runs):
-    valid = [r["timing"] for r in runs if r["failure"] is None]
+    valid = [r for r in runs if r["failure"] is None]
     failures = Counter(r["failure"] for r in runs if r["failure"] is not None)
     # Preserve repeated IDs and never line up two different observed sequences by index.
     sequences = defaultdict(list)
-    for timing in valid:
+    for run in valid:
+        timing = run["timing"]
         key = tuple((s["id"], s["motion_type"]) for s in timing["segments"])
         sequences[key].append(timing)
     paths = []
@@ -45,15 +60,13 @@ def summarize(runs):
                 wait_to_next_s=distribution([t["joins"][i]["between_s"] for t in times])
                 if i+1 < len(path) else None))
         paths.append(dict(n=len(times), segments=segments))
-    paired = [r for r in runs if r.get("external_s") is not None and not r["failure"]]
-    differences = [r["external_s"]-r["timing"]["total_s"] for r in paired]
+    by_end = {}
+    for name, observed in (("observed", True), ("unobserved", False)):
+        subset = [r for r in valid if r["timing"]["end_observed"] == observed]
+        by_end[name] = dict(n=len(subset), **timing_summary(subset))
     return dict(trials=len(runs), failures=dict(failures), failure_rate=sum(failures.values())/len(runs),
-                external_pairs=len(paired), missing_external=len(valid)-len(paired),
-                external_s=distribution([r["external_s"] for r in paired]),
-                external_minus_observed_s=distribution(differences),
-                absolute_difference_s=distribution([abs(x) for x in differences]),
-                observed_total_s=distribution([t["total_s"] for t in valid]),
-                unobserved_ends=sum(not t["end_observed"] for t in valid), sequences=paths,
+                **timing_summary(valid), by_end=by_end,
+                unobserved_ends=by_end["unobserved"]["n"], sequences=paths,
                 sources=[{k: v for k, v in r.items() if k != "timing"} for r in runs])
 
 
@@ -128,6 +141,8 @@ def compare(folders, timing=None):
             external = measurement["seconds"] if measurement is not None else None
             groups[meta["firmware"], meta["config_sha256"]].append(
                 dict(run=uid, sha256=meta["sha256"], failure=failure, fault=meta["fault"],
+                     external_minus_observed_s=external-observed["total_s"]
+                     if observed and external is not None else None,
                      timing=observed, external_s=external,
                      observed_s=observed["total_s"] if observed else None,
                      end_observed=observed["end_observed"] if observed else None))

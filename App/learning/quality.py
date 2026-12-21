@@ -31,6 +31,8 @@ def breakdown(rows, slow=50.):
     flags = rows["phase_flags"].astype(int)
     phase = flags & 15
     first, last = _span(rows)
+    if first == len(rows)-1:
+        raise ValueError("動作開始後の記録がなく、所要時間を測定できません")
     dt = np.diff(rows["us"], append=rows["us"][-1]) * 1e-6
     dt[:first] = dt[last+1:] = 0
     labels = np.array(["between", "tracking", "braking", "settling", "holding",
