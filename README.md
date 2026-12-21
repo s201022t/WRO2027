@@ -154,7 +154,9 @@ python -m App.benchmark --single Logs/<board>/single01/<run>.json --dual Logs/<b
 python -m App.learning.holdout --models Models/local/<board>/ff01 --version <20桁の版> --output Logs/<board>/evaluation.json Logs/<board>/ff02
 ```
 
-benchmark は両方の機体ログと既定のビルド済み firmware.bin を照合する。保存した旧バイナリは `--single-image` と `--dual-image` で指定できる。集計値の差はデュアルコアから単コアを引いた値。終了コード0は両方の目標達成、1は未達または診断不足、2は比較中止。間引き行から全周期の P99.9 を補完しない。
+benchmark は両方の機体ログと既定のビルド済み firmware.bin を照合する。保存したバイナリは `--single-image` と `--dual-image` で指定できる。各画像のコア構成が指定と一致し、両者の source_id が同じ場合に比較する。構成情報のない旧版は比較中止となるため、同じソースから両構成をビルドして再計測する。source_id は Robot/identity.py がビルドフラグ追加前に算出する。外部ライブラリやツールチェーンの一致、真正性は保証しない。
+
+集計値の差はデュアルコアから単コアを引いた値。終了コード0は両方の目標達成、1は未達または診断不足、2は比較中止。間引き行から全周期の P99.9 を補完しない。
 
 holdout は学習元とは別の起動・セッションで取得した AutoFF 8走を1組として、固定した物理 FF の出力予測誤差を左右・方向・条件別に集計する。末尾に評価用フォルダを複数指定できる。日付や荷重は各 collect で記録する。再学習や機体への書込みは行わず、閉ループ走行の改善は別に評価する。
 

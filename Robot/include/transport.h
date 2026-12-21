@@ -35,8 +35,16 @@ static bool runReady=false,configChanged=false;
 
 namespace linkio {
 using namespace wire;
-constexpr char identity[]="WRO2350:" BUILD_STR(MOTION_BUILD);
-static_assert(sizeof(identity)==25);
+// Preserve the NUL-terminated uploader ID. Include comparison metadata in the
+// same object consumed by origin() so it survives linker garbage collection.
+constexpr char identity[]="WRO2350:" BUILD_STR(MOTION_BUILD) "\0"
+#ifdef MOTION_SINGLE_CORE
+    "single:"
+#else
+    "dual:"
+#endif
+    BUILD_STR(MOTION_SOURCE);
+static_assert(sizeof(BUILD_STR(MOTION_BUILD))==17 && sizeof(BUILD_STR(MOTION_SOURCE))==17);
 static bool mounted=false, updating=false, rebootPending=false, failed=false;
 static uint32_t lastActivity=0, imageSize=0, offset=0;
 static uint8_t digest[32], nonce[16], board[8], sample[24]{}, boot[8];

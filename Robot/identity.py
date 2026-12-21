@@ -19,5 +19,6 @@ for folder in ("include", "src", "lib", "config"):
             source(path)
 source(root / "platformio.ini")
 source(root / "identity.py")
+source_id = digest.hexdigest()[:16]
 digest.update(str(env.GetProjectOption("build_flags")).encode())
-env.Append(CPPDEFINES=[("MOTION_BUILD", digest.hexdigest()[:16])])
+env.Append(CPPDEFINES=[("MOTION_BUILD", digest.hexdigest()[:16]), ("MOTION_SOURCE", source_id)])

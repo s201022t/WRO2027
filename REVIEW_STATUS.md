@@ -1,6 +1,6 @@
 # 統合レビュー台帳
 
-2026-12-21 更新。着手時の main は 6c5e183。01・02 の対象 1079475、03 の対象 d8f6c8b から着手時まで実装の差分なし。以下は 7850315（23b80b0 に統合）と PR #2（767f777）、PR #3（fd036bd）、PR #4（53c480c）、PR #5（2c5cece）、PR #6（9a66223）、PR #7（d9e9e54）、PR #8（faa6e00）、codex/recovery-parity の変更を合わせた評価。旧指摘は同じ課題の行に統合した。過去資料の実測前の数値は目標・仮説として扱う。
+2026-12-21 更新。着手時の main は 6c5e183。01・02 の対象 1079475、03 の対象 d8f6c8b から着手時まで実装の差分なし。以下は 7850315（23b80b0 に統合）と PR #2（767f777）、PR #3（fd036bd）、PR #4（53c480c）、PR #5（2c5cece）、PR #6（9a66223）、PR #7（d9e9e54）、PR #8（faa6e00）、PR #9（8a5df31）、codex/benchmark-core-mode の変更を合わせた評価。旧指摘は同じ課題の行に統合した。過去資料の実測前の数値は目標・仮説として扱う。
 
 * M は [統合指示書](WRO2027_MASTER_DEVELOPMENT.txt) 冒頭、S は [機体仕様](WRO2027_ROBOT_SPEC.txt) の章。01 は [初回レビュー](WRO2027_CODEX_REVIEW.txt) §1 の同名 ID と付記の章、02 は [追加レビュー](WRO2027_CODEX_REVIEW_02.txt) の章、03 は [統合レビュー](WRO2027_CODEX_REVIEW_03.txt) の見出し。
 * **全行とも実機証拠なし、実機未検証。HARDWARE_VERIFIED は0件。** TESTED は記したソフトウェア試験の範囲で合格、IMPLEMENTED は実装・ビルドのみ、OPEN は重要な残件あり、DEFERRED は条件待ち。各行の右端が受入に残る作業。性能改善、走行成功率、競技適合を認定していない。
@@ -8,7 +8,7 @@
 
 ## 試験の根拠
 
-[README の環境設定](README.md)後、ルートで `python -m pytest -q --tb=short Tests` を実行。**148件一括合格（33.01秒）**。下記の符号は各行の試験コマンドと結果を示す。個別再現は Tests を表のファイルに置換する。
+[README の環境設定](README.md)後、ルートで `python -m pytest -q --tb=short Tests` を実行。**154件一括合格（36.56秒）**。下記の符号は各行の試験コマンドと結果を示す。個別再現は Tests を表のファイルに置換する。
 
 |符号|対象|結果・証拠の範囲|
 |---|---|---|
@@ -18,7 +18,7 @@
 |Q|Tests/test_learning.py と Tests/test_quality.py|19＋27件合格。ログ異常、移行・同時更新、同定、候補、独立評価、時間内訳|
 |D|Tests/test_routes.py|8件合格。終端観測別の分布、外部計時の照合・欠測、校正版、複数走行の待ち時間分布、異常停止、全件失敗、重複・混在・破損を確認|
 |H|Tests/test_holdout.py|13件合格。P1-02 / P0-ML の App/learning/holdout.py で別セッションの固定 FF 誤差と原本重複排除を確認|
-|T|Tests/test_benchmark.py|16件合格。P0-HW の App/benchmark.py で単・双の診断差、欠落、条件不一致を確認|
+|T|Tests/test_benchmark.py|22件合格。構成の逆転・同種、ソース違い、旧版・不完全・重複マーカーの拒否を含む。P0-HW の App/benchmark.py で単・双の診断差、欠落、条件不一致を確認|
 |V|Tests/test_vision.py|7件合格。任意の外部評価処理|
 |R| `pio run -d Robot -e motion2350 -j 2` と `pio run -d Robot -e single -j 2` |両方成功。既定 Passive・未登録鍵。実行・書込なし|
 |B| `pio run -d Bridge -e xiao -j 2` |成功。既存 Bridge のビルド。BLE 実通信なし|
