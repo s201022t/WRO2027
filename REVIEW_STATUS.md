@@ -1,6 +1,6 @@
 # 統合レビュー台帳
 
-2026-12-21 更新。着手時の main は 6c5e183。01・02 の対象 1079475、03 の対象 d8f6c8b から着手時まで実装の差分なし。以下は 7850315（23b80b0 に統合）と PR #2（767f777）、codex/offline-validation の作業ツリーを合わせた評価。旧指摘は同じ課題の行に統合した。過去資料の実測前の数値は目標・仮説として扱う。
+2026-12-21 更新。着手時の main は 6c5e183。01・02 の対象 1079475、03 の対象 d8f6c8b から着手時まで実装の差分なし。以下は 7850315（23b80b0 に統合）と PR #2（767f777）、PR #3（fd036bd）、codex/ota-recovery の作業ツリーを合わせた評価。旧指摘は同じ課題の行に統合した。過去資料の実測前の数値は目標・仮説として扱う。
 
 * M は [統合指示書](WRO2027_MASTER_DEVELOPMENT.txt) 冒頭、S は [機体仕様](WRO2027_ROBOT_SPEC.txt) の章。01 は [初回レビュー](WRO2027_CODEX_REVIEW.txt) §1 の同名 ID と付記の章、02 は [追加レビュー](WRO2027_CODEX_REVIEW_02.txt) の章、03 は [統合レビュー](WRO2027_CODEX_REVIEW_03.txt) の見出し。
 * **全行とも実機証拠なし、実機未検証。HARDWARE_VERIFIED は0件。** TESTED は記したソフトウェア試験の範囲で合格、IMPLEMENTED は実装・ビルドのみ、OPEN は重要な残件あり、DEFERRED は条件待ち。各行の右端が受入に残る作業。性能改善、走行成功率、競技適合を認定していない。
@@ -8,12 +8,12 @@
 
 ## 試験の根拠
 
-[README の環境設定](README.md)後、ルートで `python -m pytest -q --tb=short Tests` を実行。**106件一括合格（33.62秒）**。下記の符号は各行の試験コマンドと結果を示す。個別再現は Tests を表のファイルに置換する。
+[README の環境設定](README.md)後、ルートで `python -m pytest -q --tb=short Tests` を実行。**119件一括合格（29.83秒）**。下記の符号は各行の試験コマンドと結果を示す。個別再現は Tests を表のファイルに置換する。
 
 |符号|対象|結果・証拠の範囲|
 |---|---|---|
 |F|Tests/test_firmware.py|2件合格。C++17 の runtime.cpp と motion.cpp をコンパイル・実行し、C++ 生成の V2 バイナリも Python で照合|
-|C|Tests/test_communication.py|5件合格。フレーム破損・分割、排他、再送、部分ファイル、OTA の模擬応答と署名対象|
+|C|Tests/test_communication.py|18件合格。フレーム破損・分割、排他、再送、部分ファイル、OTA の模擬応答と署名対象|
 |S|Tests/test_session.py|21件合格。中断取消、別操作の検知、SAVE前の走行順再検査。模擬機体と解析的入力で26走の採用経路、復元、通信・電源・保存障害、条件変更、原本からの指標再計算。報告のハッシュを更新しても誤った指標を検出|
 |Q|Tests/test_learning.py と Tests/test_quality.py|19＋23件合格。ログ異常、移行・同時更新、同定、候補、独立評価、時間内訳|
 |H|Tests/test_holdout.py|13件合格。P1-02 / P0-ML の App/learning/holdout.py で別セッションの固定 FF 誤差と原本重複排除を確認|
@@ -36,7 +36,7 @@
 |---|---|---|---|---|---|
 |P0-01|01§2、02§2、03統合|TESTED|分離していた通信と学習を session.py の inspect / collect / tune / verify で統合。機体別排他、物理開始待ち、条件付き checkpoint、永続化後の ACK、再照合、試験と採否の再開|C S Q|実 BLE で全経路、PC 強制終了、機体再起動を確認。別起動の継続は保存結果照合を除き拒否。転送前の機体 RAM は電源断で失われ得る。自動位置復帰なし|
 |P0-04|01、02§3、03統合|TESTED|wire.py、records.py、protocol.h、transport.h。既存 CRC と直前応答キャッシュを維持し要求を直列化。通知あふれをエラー化、同一要求再送、機体・起動・走行 ID、全体 CRC、部分再開、読戻しで応答消失を処理|C S F R B|既存 Bridge/src/main.cpp のバッファ飽和、最大448032 B の所要時間、実切断・重複・再接続、UNDO を機体で試す|
-|P0-05|01、02§3|IMPLEMENTED|Tools/keygen.py、Tools/upload.py、wire.py、transport.h、.gitignore。鍵生成・USB 登録と失効手順、OTA 開始・各 DATA・終了の署名、オフセット、最終 SHA-256 と再起動後の版照合|C R B。鍵パスの Git 除外も確認|実鍵登録・失効・更新中断・改変・電源断・USB 復旧。BLE ペアリング、秘匿性、機体の暗号学的認証、乱数品質は未確認|
+|P0-05|01、02§3|IMPLEMENTED|Tools/keygen.py、Tools/upload.py、wire.py、transport.h、.gitignore。鍵生成・USB 登録と失効手順、OTA 開始・各 DATA・終了の署名、オフセット、最終 SHA-256 と再起動後の版照合。PC で起動・版・ファイル・転送位置を固定し、電源断、別更新、END 応答消失・CRC 異常、START / DATA / END の保存エラーを模擬試験|C R B。鍵パスの Git 除外も確認|実鍵登録・失効・更新中断・改変・電源断・USB 復旧。BLE ペアリング、秘匿性、機体の暗号学的認証、乱数品質は未確認|
 |P0-06|01§2/4、02§2、03統合|TESTED|従来の proved 単独判定を補い session.py、quality.py、transport.h で21係数の一時 SET と READ、交互比較、独立確認、明示 SAVE、保存世代と CRC 照合、基準全量復元を分離。ファーム別二重スロット|S Q R|実 Flash の破損・電源断、再起動時の最新有効版、悪化時の実機復元、別 PC で再確認|
 |P0-07|01、02§4、03学習|TESTED|一律停止から wire.py、session.py、learning/__init__.py、optimize.py で通信再取得、計測不良、性能制約、危険停止を分離。再接続は最大5回。失敗を記録し探索で除外。比較中も各走行の違反で復元、機体異常は HALTED|C S Q|実機故障時のラッチ、臨時設定の手動点検、異なる試験群への失敗情報の適用範囲を確認|
 
@@ -62,4 +62,4 @@
 |P1-ARM|M、03旋回|DEFERRED|motion.h、settings.h。逐次実行と電源承認、ログを維持。並列化は保留|F R。並列試験なし|機械干渉、電流、保持反力、完了検知と安全姿勢が確認できた場合に限定|
 |P1-VISION|01§7F、03映像|DEFERRED|App/vision/measure.py の保存形式を修正。外部評価は任意。旧映像の未校正区間は教師に使わない|V Q|必要時のみ校正済み独立計測を行う|
 |P1-RULES|S5、02§7/9、03統合|DEFERRED|settings.h、main.cpp、README。練習と固定 Program、wireless=false、XIAO 停止手順を分離|R B は練習用のみ|2027年国内正式規則の公開後に寸法・電源・時間・通信・AI 利用等を照合し、PC なし・無線停止を実機確認|
-|P0-MGMT|M管理、01§5–7、02§6/8、03管理|TESTED|表題のみだった README を拡充。AGENTS、台帳、引継ぎ、requirements.txt、Tools/env.ps1、.github/workflows/ci.yml、Tests を整備|F C S Q V R B。ローカル実行|PR #2 の CI は全件成功。追加分の CI、別 PC のクリーン環境と実測証拠の登録は未確認。鍵・大量原本は Git から除外|
+|P0-MGMT|M管理、01§5–7、02§6/8、03管理|TESTED|表題のみだった README を拡充。AGENTS、台帳、引継ぎ、requirements.txt、Tools/env.ps1、.github/workflows/ci.yml、Tests を整備|F C S Q V R B。ローカル実行|PR #2 と #3 の CI は全件成功。追加分の CI、別 PC のクリーン環境と実測証拠の登録は未確認。鍵・大量原本は Git から除外|
