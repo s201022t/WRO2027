@@ -133,6 +133,45 @@ def test_yaw_deadband_and_missing_observations():
     assert yaw["peak_abs_dps"] is None and yaw["reversals"] is None
 
 
+@pytest.mark.parametrize("stride", [1, 20])
+def test_repeated_braking_and_hold_excursion(stride):
+    rows = np.zeros(11, dtype=[(k, float) for k in PROGRAM_FIELDS])
+    rows["us"] = np.arange(11)*stride*1000
+    rows["phase_flags"] = [2, 2|16, 1, 2, 2, 3, 3, 4, 4, 4, 0]
+    rows["left"] = [0, -4, -100, -200, -202, -203, -204, -204, -207, -204, 0]
+    rows["right"] = -rows["left"]
+    rows["measured_l"] = [-70, -20, 500, 40, 10, 5, 0, 0, -10, 0, 0]
+    result = breakdown(rows, params=dict(mmL=-.5, mmR=.25))
+    first, second, settle, hold = result["segments"][0]["stop_windows"]
+    assert first["left"]["delta_mm"] == 2 and first["right"]["delta_mm"] == 1
+    assert first["left"]["entry_mm_s"] == -70 and first["left"]["last_mm_s"] == -20
+    assert second["left"]["delta_mm"] == 1 and settle["phase"] == "settling"
+    assert hold["left"]["delta_mm"] == 0 and hold["left"]["peak_excursion_mm"] == 1.5
+    rows["phase_flags"][3:5] = 1
+    other = breakdown(rows, params=dict(mmL=-.25, mmR=.25))
+    report = summarize([dict(failure=None, timing=t) for t in (result, other)])
+    stops = report["sequences"][0]["segments"][0]["stops"]
+    brake = stops["braking"]
+    assert brake["runs"] == 2 and brake["windows"] == 3
+    assert brake["left"]["peak_abs_mm_s"]["maximum"] == 70
+    assert brake["left"]["peak_excursion_mm"]["median"] == 1.5
+    assert stops["holding"]["right"]["abs_delta_mm"]["maximum"] == 0
+
+
+@pytest.mark.parametrize("scale", [None, 0, True, float("nan"), 11])
+def test_missing_wheel_scale_and_single_hold_sample(scale):
+    rows = np.zeros(4, dtype=[(k, float) for k in PROGRAM_FIELDS])
+    rows["us"] = np.arange(4)*1000
+    rows["phase_flags"] = [3, 3, 4, 0]
+    result = breakdown(rows, params=dict(mmL=scale, mmR=.25))
+    report = summarize([dict(failure=None, timing=result)])
+    stops = report["sequences"][0]["segments"][0]["stops"]
+    assert "braking" not in stops and stops["holding"]["single_samples"] == 1
+    assert stops["holding"]["right"]["abs_delta_mm"] is None
+    assert stops["settling"]["left"]["peak_excursion_mm"] is None
+    assert stops["settling"]["right"]["peak_excursion_mm"]["maximum"] == 0
+
+
 def test_wait_distribution_and_different_segment_sequences():
     def run(ids, wait):
         segments = [dict(id=i, motion_type=1, seconds=.2, phase_s={"tracking": .2},

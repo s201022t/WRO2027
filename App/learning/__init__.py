@@ -242,7 +242,7 @@ def process(base: Path, models: Path) -> dict:
             metrics = result["metrics"]
             metrics.update(timing(data))
             if meta["mode"] in (3, 5):
-                metrics["phases"] = breakdown(data)
+                metrics["phases"] = breakdown(data, params=meta.get("params"))
             record["ok"] = True
             related.append(record)
             model = None

@@ -43,7 +43,35 @@ def segment_yaw(rows):
     return result
 
 
-def breakdown(rows, slow=50.):
+def stop_windows(rows, params):
+    """Use only observations within each uninterrupted control phase."""
+    phase = rows["phase_flags"].astype(int) & 15
+    edges = np.flatnonzero(np.diff(phase)) + 1
+    names = {2: "braking", 3: "settling", 4: "holding"}
+    windows = []
+    for start, end in zip(np.r_[0, edges], np.r_[edges, len(rows)]):
+        if phase[start] not in names:
+            continue
+        part = rows[start:end]
+        window = dict(phase=names[phase[start]], samples=len(part),
+                      start_us=int(part["us"][0]), last_us=int(part["us"][-1]))
+        for side, suffix in (("left", "l"), ("right", "r")):
+            speed = part["measured_" + suffix]
+            scale = (params or {}).get("mm" + suffix.upper())
+            wheel = dict(entry_mm_s=float(speed[0]), last_mm_s=float(speed[-1]),
+                         peak_abs_mm_s=float(np.max(np.abs(speed.astype(float)))),
+                         peak_excursion_mm=None, delta_mm=None)
+            if (len(part) >= 2 and type(scale) in (int, float)
+                    and float(np.float32(.0001)) <= abs(scale) <= 10):
+                position = part[side].astype(float)
+                delta = (position-position[0])*scale
+                wheel.update(peak_excursion_mm=float(np.max(abs(delta))), delta_mm=float(delta[-1]))
+            window[side] = wheel
+        windows.append(window)
+    return windows
+
+
+def breakdown(rows, slow=50., *, params=None):
     """Account each interval once. Concurrent servo activity is reported separately."""
     if "phase_flags" not in rows.dtype.names:
         return None
@@ -78,6 +106,7 @@ def breakdown(rows, slow=50.):
         block = labels[idx]
         segments.append(dict(id=seg, motion_type=int(rows["motion_type"][a]),
                              yaw=segment_yaw(rows[a:b+1]),
+                             stop_windows=stop_windows(rows[a:b+1], params),
                              seconds=float(dt[idx].sum()), start_us=int(rows["us"][a]),
                              last_us=int(rows["us"][b]),
                              phase_s={k: float(dt[idx[block == k]].sum()) for k in np.unique(block)},
@@ -151,7 +180,7 @@ def internal(meta, rows, *, times=None):
     stop = slice(j, max(j+1, int(np.searchsorted(t, t[j]+.020, side="right"))))
     rate = rows["rate_dps"]
     if times is None and v2:
-        times = breakdown(rows)
+        times = breakdown(rows, params=p)
     condition = {k: meta.get(k) for k in ("board", "firmware", "profile", "conditions",
                                          "target_mm", "target_deg", "duration_s", "trajectory_id",
                                          "calibration_id", "schema")}

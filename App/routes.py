@@ -49,6 +49,30 @@ def competition_summary(runs):
                 successful_timing=timing_summary(passed))
 
 
+def stop_summary(spans):
+    """Weight each run once, using its worst observed window per metric."""
+    result = {}
+    for phase in ("braking", "settling", "holding"):
+        groups = [[w for w in s.get("stop_windows", []) if w["phase"] == phase] for s in spans]
+        present = [g for g in groups if g]
+        if not present:
+            continue
+        summary = dict(runs=len(present), windows=sum(map(len, present)),
+                       single_samples=sum(w["samples"] == 1 for g in present for w in g))
+        for side in ("left", "right"):
+            metrics = {}
+            for key in ("peak_abs_mm_s", "peak_excursion_mm", "delta_mm"):
+                maxima = []
+                for group in present:
+                    values = [abs(w[side][key]) for w in group if w[side][key] is not None]
+                    if values:
+                        maxima.append(max(values))
+                metrics["abs_delta_mm" if key == "delta_mm" else key] = distribution(maxima)
+            summary[side] = metrics
+        result[phase] = summary
+    return result
+
+
 def summarize(runs):
     valid = [r for r in runs if r["failure"] is None]
     failures = Counter(r["failure"] for r in runs if r["failure"] is not None)
@@ -75,6 +99,7 @@ def summarize(runs):
                              insufficient=len(spans)-len(deltas))
             segments.append(dict(id=segment, motion_type=motion,
                 yaw=yaw_stats,
+                stops=stop_summary(spans),
                 seconds=distribution([s["seconds"] for s in spans]),
                 phase_s={k: distribution([s["phase_s"].get(k, 0.) for s in spans]) for k in phases},
                 saturated_s=distribution([s["saturated_s"] for s in spans]),
@@ -163,7 +188,7 @@ def compare(folders, timing=None, outcomes=None):
                 failure = "safety"
             elif meta["anomalies"] or trial["status"] == "rejected":
                 failure = failure or "data"
-            observed = None if failure else breakdown(read_rows(base, meta))
+            observed = None if failure else breakdown(read_rows(base, meta), params=meta["params"])
             measurement = measurements.pop(uid, None)
             if measurement is not None:
                 require(measurement["sha256"] == meta["sha256"], "外部計時と原本が不一致です")
