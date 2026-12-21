@@ -22,6 +22,23 @@ struct Lifecycle {
     }
 };
 
+struct CalibrationGuard {
+    static constexpr uint32_t timeoutMs=2500, maxGapMs=10;
+    const uint32_t start;
+    uint32_t lastFresh;
+    explicit CalibrationGuard(uint32_t now):start(now),lastFresh(now) {}
+    Fault check(uint32_t now, bool emergency) const {
+        if (emergency) return EmergencyStop;
+        if (now-start>=timeoutMs) return CalibrationError;
+        return now-lastFresh>maxGapMs ? Stale : Good;
+    }
+    Fault received(uint32_t now, bool emergency) {
+        Fault status=check(now,emergency);
+        if (status==Good) lastFresh=now;
+        return status;
+    }
+};
+
 // Calibration units are deg/s. Only feed fresh IMU samples, never repeated registers.
 struct QuietWindow {
     static constexpr unsigned samples=400;

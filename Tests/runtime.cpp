@@ -93,6 +93,32 @@ static void startButton() {
 }
 
 static void calibration() {
+    for (uint32_t start : {0u,0xfffffffau}) {
+        ml::CalibrationGuard clock(start);
+        assert(clock.check(start+10,false)==ml::Good);
+        // Polling the status register must not renew freshness.
+        assert(clock.received(start+11,false)==ml::Stale);
+        assert(clock.lastFresh==start);
+        ml::CalibrationGuard active(start);
+        assert(active.received(start+10,false)==ml::Good);
+        assert(active.check(start+20,false)==ml::Good);
+        assert(active.check(start+21,false)==ml::Stale);
+        assert(active.received(start+20,true)==ml::EmergencyStop);
+        assert(active.lastFresh==start+10);
+
+        // Last valid gyro sample arrives before the deadline; ADC may finish later.
+        ml::CalibrationGuard deadline(start);
+        ml::QuietWindow quiet;
+        for (unsigned t=1;t<=2499;++t) {
+            assert(deadline.received(start+t,false)==ml::Good);
+            assert(quiet.add(1,t<2100)==(t==2499));
+        }
+        assert(deadline.check(start+2499,false)==ml::Good);
+        assert(deadline.check(start+2499,true)==ml::EmergencyStop);
+        assert(deadline.check(start+2500,false)==ml::CalibrationError);
+        assert(deadline.received(start+2500,false)==ml::CalibrationError);
+        assert(deadline.check(start+2510,true)==ml::EmergencyStop);
+    }
     ml::QuietWindow w;
     for (unsigned i=0;i<399;++i) assert(!w.add(1,false));
     assert(!w.add(1,true) && !w.n);

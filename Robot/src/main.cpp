@@ -327,35 +327,24 @@ void snapshot() {
     setSnapshot(l,r,(z-bias)*cfg::gyroSign,reflect);
 }
 
-ml::Fault calibrateGyro() {
+ml::Fault calibrateGyro(ml::CalibrationGuard& guard,ml::QuietWindow& window) {
     uint32_t l,r,x,y;
     if (!board::counts(l,r)) return ml::CounterError;
-    ml::QuietWindow window;
-    uint32_t start=millis(),last=start;
-    while (millis()-start<2500) {
-        if (emergencyActive()) return ml::EmergencyStop;
+    for (;;) {
+        if (auto fault=guard.check(millis(),emergencyActive())) return fault;
         uint8_t status;
         if (!board::readReg(0x3a,&status,1)) return ml::IMUError;
-        if (millis()-last>10) return ml::Stale;
         if (!(status&1)) { delayMicroseconds(150); continue; }
-        last=millis();
         float z;
         if (!board::readZ(z)) return ml::IMUError;
+        if (auto fault=guard.received(millis(),emergencyActive())) return fault;
         if (!board::counts(x,y)) return ml::CounterError;
         uint16_t adc[4];
         if (!board::reflect(adc)) return ml::SensorError;
-        bool accepted=window.add(z,l!=x || r!=y);
+        if (auto fault=guard.check(millis(),emergencyActive())) return fault;
+        if (window.add(z,l!=x || r!=y)) return ml::Good;
         l=x; r=y;
-        diagnostics.retries=window.retries;
-        if (accepted) {
-            diagnostics.bias=bias=window.mean;
-            diagnostics.variance=window.variance();
-            diagnostics.drift=window.drift;
-            ++diagnostics.version;
-            return ml::Good;
-        }
     }
-    return ml::CalibrationError;
 }
 
 // A separate passive fixture is required for each colour. Report only,
@@ -417,10 +406,19 @@ bool calibrate() {
     runReady=false;
     board::stop();
     board::show(0x000010);
-    uint32_t start=millis();
-    auto result=calibrateGyro();
-    diagnostics.calibrationMs=millis()-start;
+    ml::CalibrationGuard guard(millis());
+    ml::QuietWindow window;
+    auto result=calibrateGyro(guard,window);
+    const uint32_t end=millis();
+    diagnostics.calibrationMs=end-guard.start;
+    diagnostics.retries=window.retries;
+    if (emergencyActive()) result=ml::EmergencyStop;
+    else if (result==ml::Good) result=guard.check(end,false);
     if (result!=ml::Good) {report(result);return false;}
+    diagnostics.bias=bias=window.mean;
+    diagnostics.variance=window.variance();
+    diagnostics.drift=window.drift;
+    ++diagnostics.version;
     if (cfg::wireless) {
         linkio::proved=linkio::cached=false;
         linkio::randomize();
