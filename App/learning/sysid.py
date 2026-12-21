@@ -235,6 +235,17 @@ def _correction(model, X, t, *, ordered=False):
     return correction
 
 
+def training_bounds(runs):
+    """Signed wheel velocity and acceleration extrema from fitting runs only."""
+    bounds = {}
+    for i, direction in enumerate(("forward", "reverse")):
+        x = np.vstack([features for features, _ in runs[i:4:2]])
+        x = x[x[:, 0] == 1 - 2*i]
+        bounds[direction] = {key: [float(col.min()), float(col.max())]
+                             for key, col in zip(("mm_s", "mm_s2"), x[:, 1:].T)}
+    return bounds
+
+
 def identify(logs):
     """List of (metadata, rows) ordered by the AutoFF trial index."""
     from threadpoolctl import threadpool_limits
@@ -250,6 +261,7 @@ def identify(logs):
             if abs(amplitude(second, side) - .9 * amplitude(first, side)) > .004:
                 raise ValueError("AutoFF の検証時振幅が学習時の 90% と一致しません")
         coef, report = _physical(*_stack(runs[:4]))
+        report["training_bounds"] = training_bounds(runs[:4])
         report.update(_diagnostics(runs[:4], coef, logs[:4], side))
         X, y = _stack(runs[4:])
         test = stats(X @ coef - y)

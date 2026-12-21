@@ -91,12 +91,39 @@ def _summarize(runs):
     # Equal weight per run, even for unequal excitation lengths.
     def summary(items):
         return {side: stats([r[side]["rmse"] for r in items]) for side in SIDES}
-    return dict(trials=len(runs), run_rmse=summary(runs),
+    coverage = {}
+    for side in SIDES:
+        groups = [r[side]["coverage"] for r in runs]
+        if any(g is None for g in groups):
+            coverage[side] = None
+            continue
+        coverage[side] = {}
+        for name in ("inside", "outside"):
+            rows = [g[name] for g in groups if g[name]["samples"]]
+            rmses = [row["errors"]["rmse"] for row in rows]
+            coverage[side][name] = dict(trials=len(rows), samples=sum(row["samples"] for row in rows),
+                                        run_rmse=stats(rmses) if rmses else None)
+    return dict(trials=len(runs), run_rmse=summary(runs), coverage=coverage,
                 by_direction={d: summary([r for r in runs if r["direction"] == d])
                               for d in ("forward", "reverse")})
 
 
-def _evaluate_session(folder, src, coef, seen):
+def _coverage(bounds, direction, features, errors):
+    if bounds is None:
+        return None
+    inside = features[:, 0] == (1 if direction == "forward" else -1)
+    for key, column in zip(("mm_s", "mm_s2"), features[:, 1:].T):
+        low, high = bounds[direction][key]
+        low, high = number(low, key), number(high, key)
+        _check(low <= high, "学習範囲の上下限が逆です")
+        inside &= (low <= column) & (column <= high)
+
+    def subset(mask):
+        return dict(samples=int(mask.sum()), errors=stats(errors[mask]) if mask.any() else None)
+    return dict(inside=subset(inside), outside=subset(~inside))
+
+
+def _evaluate_session(folder, src, coef, bounds, seen):
     files = [p for p in Path(folder).glob("*.csv") if not p.name.endswith(".vision.csv")]
     _check(len(files) == 8, f"{folder} に AutoFF の 8 本が必要です")
     loaded = [_read(p.with_suffix(""), src, seen) for p in files]
@@ -121,6 +148,7 @@ def _evaluate_session(folder, src, coef, seen):
                 _check(abs(peak - .9*runs[i-4][side]["amplitude"]) <= .004,
                        "AutoFF 低振幅試験が 90% と一致しません")
             run[side] = dict(stats(errors), samples=len(duty), amplitude=peak,
+                             coverage=_coverage(bounds[side], run["direction"], X, errors),
                              min_mm_s=float(X[:, 1].min()), max_mm_s=float(X[:, 1].max()))
         runs.append(run)
     return dict(profile=first["profile"], session=first["session"], boot_id=first.get("boot_id"),
@@ -134,7 +162,8 @@ def evaluate(models, version, folders):
     model = load_model(Path(models), version)
     coef = _source(model, seen)
     src = model["context"]
-    sessions = [_evaluate_session(folder, src, coef, seen) for folder in folders]
+    bounds = {side: model["fit"][side].get("training_bounds") for side in SIDES}
+    sessions = [_evaluate_session(folder, src, coef, bounds, seen) for folder in folders]
     _check(sessions, "独立セッションが必要です")
     groups = {}
     for session in sessions:
@@ -143,6 +172,7 @@ def evaluate(models, version, folders):
                 version=version, model_sha256=digest(canonical(model)), source=src,
                 source_data=model["data"], train_ids=model["train"], selection_ids=model["holdout"],
                 coefficient_order=["ks", "kv", "ka"], coefficients=coef, window_ms=31,
+                training_bounds=bounds,
                 error="predicted minus recorded duty fraction", sessions=sessions,
                 groups=[dict(conditions=json.loads(k), **_summarize(v)) for k, v in groups.items()])
 
