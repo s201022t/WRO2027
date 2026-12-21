@@ -81,6 +81,41 @@ def test_program_decimation_and_line_event_time(tmp_path):
     assert phases["total_s"] == pytest.approx(.10)
 
 
+@pytest.mark.parametrize("stride", [1, 20])
+def test_segment_phases_and_waits_partition_active_span(stride):
+    from App.learning.quality import breakdown
+    rows = np.zeros(12, dtype=[(k, float) for k in PROGRAM_FIELDS])
+    rows["us"] = np.arange(len(rows))*stride*1000
+    rows["us"][6] += 120  # Account on the measured clock.
+    rows["segment_id"] = [0, 3, 3, 3, 3, 0, 0, 1, 1, 3, 3, 0]
+    rows["phase_flags"] = [0, 1, 1 | 32 | 16, 2, 3, 0, 0, 5, 4, 1, 3, 0]
+    rows["measured_r"][2] = -60
+    out = breakdown(rows)
+    tick = stride / 1000
+    assert [s["id"] for s in out["segments"]] == [3, 1, 3]
+    a, b, c = out["segments"]
+    assert a["phase_s"] == pytest.approx(dict(slow=tick, tracking=tick, braking=tick, settling=tick))
+    assert a["concurrent_servo_s"] == a["saturated_s"] == pytest.approx(tick)
+    assert b["phase_s"] == pytest.approx(dict(arm_wait=tick, holding=tick))
+    assert c["phase_s"] == pytest.approx(dict(slow=tick, settling=tick))
+    assert [j["between_s"] for j in out["joins"]] == pytest.approx([2*tick, 0])
+    assert out["end_observed"] and out["max_sample_gap_us"] == stride*1000+120
+    accounted = sum(s["seconds"] for s in out["segments"]) + sum(j["between_s"] for j in out["joins"])
+    assert accounted == pytest.approx(out["total_s"])
+    assert accounted == pytest.approx(10*tick)
+
+
+def test_no_invented_tail_when_last_sample_is_active():
+    from App.learning.quality import breakdown
+    rows = np.zeros(3, dtype=[(k, float) for k in PROGRAM_FIELDS])
+    rows["us"] = [0, 20000, 40000]
+    rows["phase_flags"] = [0, 1, 3]
+    out = breakdown(rows)
+    assert not out["end_observed"] and not out["joins"]
+    assert out["total_s"] == pytest.approx(.02)
+    assert out["segments"][0]["phase_s"]["settling"] == 0
+
+
 def test_concurrent_resume_and_boards(tmp_path):
     base = v2(tmp_path / "one", 1)
     with ThreadPoolExecutor(4) as executor:

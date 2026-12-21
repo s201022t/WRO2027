@@ -94,6 +94,29 @@ tune は鍵登録済み Track の固定軌道、保存済み基準設定、起�
 
 ## 周期と走行の比較
 
+### 動作ごとの時間を確認する
+
+新規の Track・Program 走行では `analysis/run_*.json` の `metrics.phases` を確認する。V2 のタイムスタンプを使い、開始前と走行後の待機は除く。
+
+* `segments` は記録順の動作区間。同じ ID でも途中に待機や別動作があれば分ける。`phase_s` には低速、追従、制動、整定、保持、アーム待ち、通常停止に費やした秒数を記録する。低速は追従中に左右とも速度の絶対値が50 mm/s未満の時間。
+* `joins` は前後の ID と次の動作までの待ち時間 `between_s` を示す。各区間の `seconds` と各接続の `between_s` の合計が `total_s`。出力飽和の `saturated_s` とサーボ並行時間の `concurrent_servo_s` は内数なので加算しない。
+* 時間は各行から次の行までをその行の状態として集計する。`max_sample_gap_us` は記録行の最大間隔。待ち時間0は観測された待機がないことを表し、間引き中の短い停止は判定できない。`end_observed=false` は最後の動作の後に待機行がなく、最終行以降の時間が不明な場合。特に Program では外部計時も併用する。
+
+### 同一コースの走行をまとめて比較する
+
+Track または Program の collect 時に `--conditions conditions.json` を指定する。JSON にコースと校正版の識別子を含める。例は `{"route":"course-A","calibration":"fixture01","load":"A","surface":"mat01"}`。同じ条件で取得したフォルダをまとめて指定する。
+
+```powershell
+python -m App.routes Logs/<board>/route01 Logs/<board>/route02
+```
+
+COLLECTED と HALTED の記録を読み、原本・CSV と checkpoint を照合する。重複、原本破損、機体・条件・幾何設定・軌道の混在時は中止する。走行時間は原本から再集計するので旧解析キャッシュの更新は不要。
+
+* ファームウェアと設定別に、記録済み試行数、失敗内訳、失敗率を表示する。異常停止・計測不良を失敗に含める。未取得の走行は集計できない。競技課題の成否は別途記録する。
+* 正常な走行の観測時間を件数・中央値・P95・最大・母標準偏差で示す。区間の並び別に動作、位相、飽和、次動作までの待ちを比較する。全件失敗なら時間は null。unobserved_ends は終了後の待機行がない件数で、最終区間が短く見えることがある。自動採用には使わない。
+
+### 単コア・デュアルコアと物理 FF の比較
+
 単コアとデュアルコアを別々の profile で collect し、同じ空でない `--conditions conditions.json` を指定する。次のコマンドは無線通信を行わない。
 
 ```powershell
