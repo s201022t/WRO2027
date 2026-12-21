@@ -36,30 +36,48 @@ async def transfer(link, board, image, state):
     """Re-sign START with the same digest on reconnect. The MCU owns the offset."""
     s = await identify(link, board)
     if s.firmware == state["build"]:
+        if "boot" in state:
+            require(state.get("finishing") and s.boot != state["boot"],
+                    "更新終了と再起動を確認できません")
         require(s.ready, "更新後に READY を確認できません")
         return True
     if state.get("finishing"):
+        require(s.boot == state["boot"], "再起動後のビルドが異なります。USB 復旧を確認してください")
         # END may have committed immediately before disconnect. Never replay
         # END or reflash the old boot while it could still be rebooting.
         raise ConnectionError("再起動後のビルド確認待ち")
     require(s.flags & Flag.READY, "停止・初期化後に更新してください")
     digest = hashlib.sha256(image).digest()
+    if "boot" not in state:
+        require(not s.flags & Flag.UPDATING and not s.offset,
+                "別の更新が進行中です。停止を確認してください")
+        state.update(boot=s.boot, source=s.firmware, digest=digest, positions=(0,))
+    require((s.boot, s.firmware, digest) == (state["boot"], state["source"], state["digest"]),
+            "転送中に起動・ファームウェア・画像が変わりました")
+    # A lost DATA reply leaves just two possible offsets, before or after that block.
+    require(s.offset in state["positions"] and
+            (s.flags & Flag.UPDATING or not s.offset and state["positions"] == (0,)),
+            "転送位置または更新状態が変わりました")
     ready = await link.signed(Op.START, len(image), digest, status=s)
     require(len(ready) == 4, "START 応答長不一致")
     offset, = struct.unpack("<I", ready)
-    require(offset <= len(image), "転送位置不一致")
+    require(offset == s.offset, "転送位置不一致")
+    state["positions"] = (offset,)
     while True:
         status = await identify(link, board)
-        require(status.boot == s.boot and status.offset == offset and status.flags & Flag.UPDATING,
+        require(status.boot == s.boot and status.firmware == s.firmware and
+                status.offset == offset and status.flags & Flag.UPDATING and status.flags & Flag.READY,
                 "OTA セッションが変わりました")
         if offset == len(image):
             state["finishing"] = True
             await link.signed(Op.END, status=status)
             return False
         part = image[offset:offset+448]  # 64-byte Ed25519 signature inside the 512-byte body.
+        state["positions"] = (offset, offset+len(part))
         reply = await link.signed(Op.DATA, offset, part, status=status)
         offset += len(part)
         require(reply == struct.pack("<I", offset), "DATA 読戻し位置不一致")
+        state["positions"] = (offset,)
 
 
 async def upload(args):

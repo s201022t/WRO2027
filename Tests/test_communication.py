@@ -128,7 +128,9 @@ def test_log_versions_and_partial_recovery(tmp_path):
     assert not list((tmp_path / "broken").glob("*.json"))
 
 
-def test_ota_staged_digest_offset_resume_and_reboot():
+@pytest.mark.parametrize("case", ["resume", "power", "offset", "timeout", "changed",
+                                  "lost_end", "wrong_build", "same_boot", "occupied"])
+def test_ota_staged_digest_offset_resume_and_reboot(case):
     public = b"P"*32
     data = b"WRO2350:fedcba9876543210\x00"+public+bytes(4096)
     state = {"build": inspect_image(data, public)}
@@ -138,12 +140,14 @@ def test_ota_staged_digest_offset_resume_and_reboot():
     class Upload:
         s = status()
         offsets = []
+        writes = []
 
         async def info(self):
             return self.s
 
         async def signed(self, op, arg=0, body=b"", *, status):
             assert status == self.s
+            self.writes.append(op)
             if op == Op.START:
                 assert body == sha256(data).digest() and arg == len(data)
                 self.s = replace(self.s, flags=self.s.flags | 8)
@@ -156,15 +160,47 @@ def test_ota_staged_digest_offset_resume_and_reboot():
             else:
                 assert op == Op.END and self.s.offset == len(data)
                 self.s = replace(self.s, flags=71, build=state["build"].encode(), boot=b"new boot")
+                if case == "lost_end":
+                    raise ConnectionError("lost END")
             return struct.pack("<I", self.s.offset)
 
     link = Upload()
     board = status().board.hex()
+    if case == "occupied":
+        link.s = replace(link.s, flags=79)
+        with pytest.raises(ValueError, match="進行中"):
+            asyncio.run(transfer(link, board, data, state))
+        assert not link.writes
+        return
     with pytest.raises(ConnectionError):
         asyncio.run(transfer(link, board, data, state))
-    assert not asyncio.run(transfer(link, board, data, state))
+    if case in ("power", "offset", "timeout", "changed"):
+        if case == "power":
+            link.s = replace(status(), boot=b"new boot")
+        elif case == "offset":
+            link.s = replace(link.s, offset=896)
+        elif case == "timeout":
+            link.s = status()
+        else:
+            data += b"changed"
+        with pytest.raises(ValueError):
+            asyncio.run(transfer(link, board, data, state))
+        assert link.writes == [Op.START, Op.DATA]
+        return
+    if case == "lost_end":
+        with pytest.raises(ConnectionError, match="lost END"):
+            asyncio.run(transfer(link, board, data, state))
+    else:
+        assert not asyncio.run(transfer(link, board, data, state))
     assert link.offsets == list(range(0, len(data), 448))
-    assert asyncio.run(transfer(link, board, data, state))
+    if case in ("wrong_build", "same_boot"):
+        link.s = (replace(link.s, build=status().build) if case == "wrong_build"
+                  else replace(link.s, boot=status().boot))
+        with pytest.raises(ValueError, match="再起動"):
+            asyncio.run(transfer(link, board, data, state))
+    else:
+        assert asyncio.run(transfer(link, board, data, state))
+    assert link.writes.count(Op.END) == 1 and link.writes[-1] == Op.END
 
 
 def test_ota_rotates_nonce_per_signed_data_block(monkeypatch):
