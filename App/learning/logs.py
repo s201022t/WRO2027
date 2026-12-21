@@ -154,6 +154,17 @@ def read_rows(base: Path, meta: dict) -> np.ndarray:
     ):
         if data[name].min() < low or data[name].max() > high:
             raise ValueError(f"{name} が範囲外です")
+    if meta["mode"] in (1, 2):
+        for channel in ("duty_l_1000", "duty_r_1000"):
+            duty = data[channel]
+            if np.max(abs(duty)) > 200:
+                raise SafetyViolation("励振出力が20%を超えています")
+            if "index" in meta:
+                index = meta["index"]
+                if type(index) is not int or not 0 <= index < 8:
+                    raise ValueError("AutoFF 試行番号の範囲外です")
+                if np.any(duty * (1 - 2*(index % 2)) < 0):
+                    raise SafetyViolation("AutoFF の励振方向が逆です")
     return data
 
 

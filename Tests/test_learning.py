@@ -64,6 +64,24 @@ def write_ff(folder, index, uid, session=42, amplitude=.16):
     return base
 
 
+@pytest.mark.parametrize("value", [201, -1, 0, 120])
+def test_single_bad_excitation_sample(tmp_path, value):
+    from App.learning.sysid import samples
+    base = write_ff(tmp_path, 2, 1)
+    file = base.with_suffix(".csv")
+    rows = np.loadtxt(file, delimiter=",", skiprows=1)
+    # The interpolated 1 ms grid excludes the last device row.
+    rows[-1 if value else 400, 7] = value
+    np.savetxt(file, rows, delimiter=",", header=",".join(FIELDS), comments="", fmt="%d")
+    if value in (201, -1):
+        assert process(base, tmp_path / "models")["failure"] == "safety"
+    else:
+        meta = read_meta(base)
+        data = read_rows(base, meta)
+        with pytest.raises(ValueError, match="励振|原本"):
+            samples(data, meta, "left")
+
+
 def test_pipeline_timing_duplicate_and_error(tmp_path):
     models = tmp_path / "models"
     base = write_run(tmp_path)

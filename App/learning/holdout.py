@@ -14,7 +14,7 @@ import re
 from ..communication import records
 from . import load_model
 from .logs import canonical, digest, number, read_meta, read_rows, run_key, stats
-from .sysid import samples
+from .sysid import amplitude, samples
 
 SIDES = ("left", "right")
 HASHES = ("meta_sha256", "csv_sha256", "sha256")
@@ -116,11 +116,11 @@ def _evaluate_session(folder, src, coef, seen):
         for side in SIDES:
             X, duty = samples(data, meta, side)
             errors = X @ coef[side] - duty
-            amplitude = float(abs(duty).max())
+            peak = amplitude(data, side)
             if i >= 4:
-                _check(abs(amplitude - .9*runs[i-4][side]["amplitude"]) <= .004,
+                _check(abs(peak - .9*runs[i-4][side]["amplitude"]) <= .004,
                        "AutoFF 低振幅試験が 90% と一致しません")
-            run[side] = dict(stats(errors), samples=len(duty), amplitude=amplitude,
+            run[side] = dict(stats(errors), samples=len(duty), amplitude=peak,
                              min_mm_s=float(X[:, 1].min()), max_mm_s=float(X[:, 1].max()))
         runs.append(run)
     return dict(profile=first["profile"], session=first["session"], boot_id=first.get("boot_id"),
