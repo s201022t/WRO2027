@@ -38,14 +38,30 @@ def breakdown(rows, slow=50.):
     peak = np.maximum(abs(rows["measured_l"]), abs(rows["measured_r"]))
     labels[(phase == 1) & (peak < slow)] = "slow"
     times = {name: float(dt[labels == name].sum()) for name in np.unique(labels)}
-    segments = []
-    for i in np.unique(rows["segment_id"][first:last+1]):
-        idx = np.flatnonzero((rows["segment_id"] == i) & (phase != 0))
-        if not len(idx):
-            continue
-        segments.append(dict(id=int(i), motion_type=int(rows["motion_type"][idx[0]]),
-                             seconds=float(dt[idx].sum()), start_us=int(rows["us"][idx[0]]),
-                             last_us=int(rows["us"][idx[-1]])))
+    # Split by observed activity in time order. A repeated ID after an idle
+    # interval is a new span. Idle time belongs to the join, never both spans.
+    active = np.flatnonzero(phase)
+    ids, motions = rows["segment_id"][active], rows["motion_type"][active]
+    cuts = np.flatnonzero((np.diff(active) != 1) | (np.diff(ids) != 0)
+                          | (np.diff(motions) != 0)) + 1
+    concurrent = ((flags >> 5) != 0) & (phase != 5)
+    segments, joins = [], []
+    previous = None
+    for idx in np.split(active, cuts):
+        a, b = idx[0], idx[-1]
+        seg = int(rows["segment_id"][a])
+        if previous is not None:
+            joins.append(dict(from_id=segments[-1]["id"], to_id=seg,
+                              start_us=int(rows["us"][previous+1]), end_us=int(rows["us"][a]),
+                              between_s=float(dt[previous+1:a].sum())))
+        block = labels[idx]
+        segments.append(dict(id=seg, motion_type=int(rows["motion_type"][a]),
+                             seconds=float(dt[idx].sum()), start_us=int(rows["us"][a]),
+                             last_us=int(rows["us"][b]),
+                             phase_s={k: float(dt[idx[block == k]].sum()) for k in np.unique(block)},
+                             concurrent_servo_s=float(dt[idx[concurrent[idx]]].sum()),
+                             saturated_s=float(dt[idx[(flags[idx] & 16) != 0]].sum())))
+        previous = b
     transition = rows["transition_flags"].astype(int)
     events = []
     for k in np.flatnonzero(transition):
@@ -59,8 +75,10 @@ def breakdown(rows, slow=50.):
                            line_lag_ticks=lag,
                            line_detected_us_estimate=sampled-lag*1000 if line else None))
     return dict(seconds=times, total_s=float(dt.sum()), slow_mm_s=slow,
-                concurrent_servo_s=float(dt[((flags >> 5) != 0) & (phase != 5)].sum()),
-                segments=segments, events=events)
+                concurrent_servo_s=float(dt[concurrent].sum()),
+                max_sample_gap_us=int(np.diff(rows["us"]).max()) if len(rows) > 1 else None,
+                end_observed=last < len(rows)-1,
+                segments=segments, joins=joins, events=events)
 
 
 def saturation(meta, rows):
@@ -83,7 +101,7 @@ def _overshoot(x, goal):
     return max(0., float(np.max(np.sign(goal)*(x - goal))))
 
 
-def internal(meta, rows):
+def internal(meta, rows, *, times=None):
     p = meta["params"]
     mm, deg = (number(meta.get("target_"+u), u) for u in ("mm", "deg"))
     sat = saturation(meta, rows)
@@ -110,7 +128,8 @@ def internal(meta, rows):
     errors = (velocity-refs)[:, active]
     stop = slice(j, max(j+1, int(np.searchsorted(t, t[j]+.020, side="right"))))
     rate = rows["rate_dps"]
-    times = breakdown(rows)
+    if times is None and v2:
+        times = breakdown(rows)
     condition = {k: meta.get(k) for k in ("board", "firmware", "profile", "conditions",
                                          "target_mm", "target_deg", "duration_s", "trajectory_id",
                                          "calibration_id", "schema")}

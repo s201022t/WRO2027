@@ -157,7 +157,7 @@ def _track_metrics(meta, data, record, metrics):
         record["gains"] = {k: number(meta["params"].get(k), k) for k in tune["bounds"]}
     elif tune:
         record["gain"] = number(meta["params"].get(tune["key"]), "調整係数")
-    metrics["internal"] = internal(meta, data)
+    metrics["internal"] = internal(meta, data, times=metrics["phases"])
     metrics["external"] = None
     camera = meta.get("camera") or {}
     if camera.get("valid") is True:
