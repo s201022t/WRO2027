@@ -24,6 +24,25 @@ def _span(rows):
     return int(ids[0]), int(ids[-1])
 
 
+def segment_yaw(rows):
+    """Summarize fresh IMU observations within one recorded segment only."""
+    fresh = rows[rows["stale_ticks"] == 0]
+    rate = fresh["rate_dps"].astype(float)
+    result = dict(fresh_samples=len(rate), stale_samples=len(rows)-len(rate),
+                  peak_abs_dps=float(np.max(abs(rate))) if len(rate) else None,
+                  delta_deg=None, reversals=None, acceleration_rms_dps2=None)
+    if len(rate) < 2:
+        return result
+    dt = np.diff(fresh["us"].astype(float)) * 1e-6
+    if np.any(dt <= 0):
+        raise ValueError("区間内の IMU 記録時刻が逆転または重複しています")
+    signs = np.sign(rate[abs(rate) > 1.])
+    result.update(delta_deg=float(fresh["yaw_deg"][-1]-fresh["yaw_deg"][0]),
+                  reversals=int(np.count_nonzero(np.diff(signs))),
+                  acceleration_rms_dps2=float(np.sqrt(np.average((np.diff(rate)/dt)**2, weights=dt))))
+    return result
+
+
 def breakdown(rows, slow=50.):
     """Account each interval once. Concurrent servo activity is reported separately."""
     if "phase_flags" not in rows.dtype.names:
@@ -58,6 +77,7 @@ def breakdown(rows, slow=50.):
                               between_s=float(dt[previous+1:a].sum())))
         block = labels[idx]
         segments.append(dict(id=seg, motion_type=int(rows["motion_type"][a]),
+                             yaw=segment_yaw(rows[a:b+1]),
                              seconds=float(dt[idx].sum()), start_us=int(rows["us"][a]),
                              last_us=int(rows["us"][b]),
                              phase_s={k: float(dt[idx[block == k]].sum()) for k in np.unique(block)},

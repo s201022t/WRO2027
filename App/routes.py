@@ -64,7 +64,17 @@ def summarize(runs):
         for i, (segment, motion) in enumerate(path):
             spans = [t["segments"][i] for t in times]
             phases = sorted(set().union(*(s["phase_s"] for s in spans)))
+            yaw = [s["yaw"] for s in spans if "yaw" in s]
+            yaw_stats = {key: distribution([r[key] for r in yaw if r[key] is not None])
+                         for key in ("fresh_samples", "stale_samples", "peak_abs_dps",
+                                     "reversals", "acceleration_rms_dps2")}
+            # Preserve the direction of clockwise-positive angle changes.
+            deltas = [r["delta_deg"] for r in yaw if r["delta_deg"] is not None]
+            yaw_stats.update(delta_deg=distribution(deltas),
+                             abs_delta_deg=distribution([abs(v) for v in deltas]),
+                             insufficient=len(spans)-len(deltas))
             segments.append(dict(id=segment, motion_type=motion,
+                yaw=yaw_stats,
                 seconds=distribution([s["seconds"] for s in spans]),
                 phase_s={k: distribution([s["phase_s"].get(k, 0.) for s in spans]) for k in phases},
                 saturated_s=distribution([s["saturated_s"] for s in spans]),

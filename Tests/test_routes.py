@@ -4,7 +4,10 @@ import json
 from dataclasses import replace
 
 import pytest
+import numpy as np
 
+from App.communication.records import PROGRAM_FIELDS
+from App.learning.quality import breakdown
 from App.routes import compare, summarize
 from App.session import Session
 from Tests.test_session import BOARD, Device
@@ -88,6 +91,46 @@ def test_reject_duplicate_mixed_and_damaged_sources(tmp_path):
     next(folder.glob("run_*.csv")).write_bytes(b"broken")
     with pytest.raises(ValueError, match="破損"):
         compare([folder])
+
+
+@pytest.mark.parametrize("stride", [1, 20])
+@pytest.mark.parametrize("sign", [1, -1])
+def test_segment_yaw_uses_fresh_samples_and_measured_intervals(stride, sign):
+    rows = np.zeros(8, dtype=[(k, float) for k in PROGRAM_FIELDS])
+    rows["us"] = np.arange(8)*1000*stride
+    rows["us"][3] += 100
+    rows["phase_flags"] = [1, 1, 2, 3, 0, 1, 1, 0]
+    rows["segment_id"] = 3
+    rows["rate_dps"] = sign*np.array([5, 5, -1, -2, 100, 8, 8, 0])
+    rows["stale_ticks"] = [0, 1, 0, 0, 0, 0, 1, 0]
+    rows["yaw_deg"] = sign*np.array([2, 3, 6, 5, 8, 9, 10, 11])
+    timing = breakdown(rows)
+    first, second = [s["yaw"] for s in timing["segments"]]
+    assert first["fresh_samples"] == 3 and first["stale_samples"] == 1
+    assert first["peak_abs_dps"] == 5 and first["delta_deg"] == 3*sign
+    assert first["reversals"] == 1 and second["reversals"] is None
+    a, b = .002*stride, .001*stride+.0001
+    assert first["acceleration_rms_dps2"] == pytest.approx(np.sqrt((36/a+1/b)/(a+b)))
+    assert second["peak_abs_dps"] == 8 and second["delta_deg"] is None
+    rows["stale_ticks"][:4] = [1, 2, 0, 1]
+    report = summarize([dict(failure=None, timing=t) for t in (timing, breakdown(rows))])
+    group, tail = report["sequences"][0]["segments"]
+    assert group["yaw"]["insufficient"] == 1
+    assert group["yaw"]["delta_deg"]["median"] == 3*sign
+    assert group["yaw"]["abs_delta_deg"]["median"] == 3
+    assert group["yaw"]["reversals"]["n"] == 1
+    assert tail["yaw"]["acceleration_rms_dps2"] is None
+
+
+def test_yaw_deadband_and_missing_observations():
+    rows = np.zeros(4, dtype=[(k, float) for k in PROGRAM_FIELDS])
+    rows["us"] = np.arange(4)*1000
+    rows["phase_flags"] = [1, 1, 0, 0]
+    rows["rate_dps"] = [1, -1, 0, 0]
+    assert breakdown(rows)["segments"][0]["yaw"]["reversals"] == 0
+    rows["stale_ticks"][:2] = [1, 2]
+    yaw = breakdown(rows)["segments"][0]["yaw"]
+    assert yaw["peak_abs_dps"] is None and yaw["reversals"] is None
 
 
 def test_wait_distribution_and_different_segment_sequences():
