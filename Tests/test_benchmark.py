@@ -19,7 +19,7 @@ CONDITIONS = {"calibration": "fixture-a", "load": "none", "battery": "usb"}
 def archive(root, name, uid, p999):
     firmware = str(uid)*16
     image = root / f"{name}.bin"
-    image.write_bytes(bytes(4096) + f"WRO2350:{firmware}\0".encode())
+    image.write_bytes(bytes(4096) + f"WRO2350:{firmware}\0{name}:abcdef0123456789\0".encode())
     # The 20 ms row interval and 100 us pre-enqueue cost must NOT be
     # presented as the 1 ms control period or the all-tick aggregate.
     blob = struct.pack("<8I", uid, 6000, 0, 0, 920, 15, 0, 20) + b"".join(
@@ -72,6 +72,7 @@ def test_compare_offline(pair, capsys):
                            "--single-image", str(sa), "--dual-image", str(db)]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["dual_minus_single"]["p999_us"] == -101
+    assert report["source_id"] == "abcdef0123456789"
     assert report["single"]["all_ticks"]["max_exec_us"] == 920
     assert report["single"]["sampled"]["span_us"] == 119980000
     assert report["nominal_period_us"] == 1000 and report["nominal_ticks"] == 120000
@@ -106,6 +107,24 @@ def test_wrong_binary(pair):
         benchmark.compare(a, b, db, sa)
     with pytest.raises(ValueError, match="同一"):
         benchmark.compare(a, b, sa, sa)
+
+
+def test_swapped_archives_with_matching_images(pair):
+    a, b, sa, db = pair
+    with pytest.raises(ValueError, match="コア構成"):
+        benchmark.compare(b, a, db, sa)
+
+
+@pytest.mark.parametrize("suffix", [
+    b"", b"dual:abcdef0123456789", b"single:abcdef0123456789\0",
+    b"dual:abcdef0123456780\0", b"dual:abcdef0123456789\0WRO2350:2222222222222222\0",
+])
+def test_incompatible_build_metadata(pair, tmp_path, suffix):
+    a, b, sa, db = pair
+    image = tmp_path / "other.bin"
+    image.write_bytes(db.read_bytes().split(b"dual:")[0] + suffix)
+    with pytest.raises(ValueError, match="ソース ID|コア構成"):
+        benchmark.compare(a, b, sa, image)
 
 
 def test_incompatible_settings(pair):

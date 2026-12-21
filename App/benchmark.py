@@ -15,13 +15,14 @@ from .session import config_hash, require
 BUILD = wire.ROOT / "Robot" / ".pio" / "build"
 
 
-def build_id(image):
-    # Use the actual archived images. The 16-digit identifier records a source
-    # fingerprint, not a signature or independent evidence of the core mode.
+def build_info(image):
+    # Build provenance for accidental mix-ups, not an authenticity check.
     data = Path(image).read_bytes()
-    ids = set(re.findall(rb"WRO2350:([0-9a-f]{16})\x00", data))
-    require(4096 <= len(data) <= 900*1024 and len(ids) == 1, "Robot バイナリのビルド ID が不正です")
-    return ids.pop().decode("ascii"), records.sha(data)
+    match = re.search(rb"WRO2350:([0-9a-f]{16})\x00(single|dual):([0-9a-f]{16})\x00", data)
+    require(4096 <= len(data) <= 900*1024 and data.count(b"WRO2350:") == 1 and match,
+            "Robot のビルド ID・コア構成・ソース ID が不正または未収録です")
+    build, mode, source = (v.decode("ascii") for v in match.groups())
+    return build, mode, source, records.sha(data)
 
 
 def capture(path, build):
@@ -92,9 +93,11 @@ def capture(path, build):
 
 
 def compare(single, dual, single_image, dual_image):
-    sa, sha = build_id(single_image)
-    db, shb = build_id(dual_image)
+    sa, mode_a, source_a, sha = build_info(single_image)
+    db, mode_b, source_b, shb = build_info(dual_image)
     require(sa != db, "同一ビルド同士は比較できません")
+    require((mode_a, mode_b) == ("single", "dual"), "ビルドのコア構成が指定と不一致")
+    require(source_a == source_b, "Robot ソース ID が不一致")
     a, b = capture(single, sa), capture(dual, db)
     a["image_sha256"], b["image_sha256"] = sha, shb
     require(a["boot_id"] != b["boot_id"] and a["run_uuid"] != b["run_uuid"]
@@ -103,7 +106,7 @@ def compare(single, dual, single_image, dual_image):
             "機体・設定・条件・再起動を照合できません")
     delta = {k: None if v is None or a["all_ticks"][k] is None else v-a["all_ticks"][k]
              for k, v in b["all_ticks"].items()}
-    return dict(scope="Passive t", nominal_ticks=120000, nominal_period_us=1000,
+    return dict(scope="Passive t", source_id=source_a, nominal_ticks=120000, nominal_period_us=1000,
                 targets=dict(max_exec_us_exclusive=1000, p999_us_inclusive=500, misses=0, log_drops=0),
                 unavailable=["actual_duration_us", "all_tick_period_jitter_us", "speed_estimator_delay_us"],
                 single=a, dual=b, dual_minus_single=delta)

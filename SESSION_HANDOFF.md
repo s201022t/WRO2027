@@ -4,7 +4,8 @@
 
 ## 再開点
 
-- 現在は codex/recovery-parity。基点は faa6e00（[PR #8](https://github.com/s201022t/WRO2027/pull/8) マージ済み）。最新 HEAD は git log -1 で確認。ACK と評価の前に試行と保存ログ、存在する V2 復旧コピーを照合する。通常再開と再ダウンロード、復旧中断や破損、ACK 応答消失を通信モックで試験。次は実 BLE で同一走行の3ファイルと機体側の受領 ID を確認する。実機未検証。
+- 現在は codex/benchmark-core-mode。基点は 8a5df31（[PR #9](https://github.com/s201022t/WRO2027/pull/9) マージ済み）。最新 HEAD は git log -1 で確認。単・双比較で firmware.bin 内の構成と共通ソース ID を確認する。次は同じツールチェーン・依存版で再ビルドした両構成で各120秒の Passive 計測を行う。旧版は比較対象外。実機未検証。
+- 前回は codex/recovery-parity。基点は faa6e00（[PR #8](https://github.com/s201022t/WRO2027/pull/8) マージ済み）。最新 HEAD は git log -1 で確認。ACK と評価の前に試行と保存ログ、存在する V2 復旧コピーを照合する。通常再開と再ダウンロード、復旧中断や破損、ACK 応答消失を通信モックで試験。次は実 BLE で同一走行の3ファイルと機体側の受領 ID を確認する。実機未検証。
 - 前回は codex/archive-recovery。基点は d9e9e54（[PR #7](https://github.com/s201022t/WRO2027/pull/7) マージ済み）。最新 HEAD は git log -1 で確認。App.session recover は完全受信済みの V2 ログをオフラインで別フォルダへ復旧する。機体 ACK と試験進捗は変更しない。実機での電源断は未検証。次は通常の再受信と復旧コピーで同一の原本・メタデータが得られるか実機で照合する。
 - 前回は codex/timing-coverage。基点は 9a66223（[PR #6](https://github.com/s201022t/WRO2027/pull/6) マージ済み）。最新 HEAD は git log -1 で確認。App.routes の by_end で終端観測別の比較と欠測率の確認が可能。最終行だけ動作中の原本は所要時間の評価を拒否する。次は実機で外部計時を記録し、両群の標本数・差・外れ値を照合する。実測未検証。
 - 前回は codex/route-evidence。基点は 2c5cece（PR #5 のマージ）。最新コミットは git log -1 で確認する。App.routes に外部計時の任意照合と試行順・校正版・profile の照合を追加した。利用方法は README の「外部計時との照合」を参照。次は実機で同じ区間を外部計時し、end_observed 別に差と欠測件数を確認する。実測未検証。
@@ -37,7 +38,7 @@ python -m App.session --help
 git diff --check
 ```
 
-最新のローカル試験は148件一括合格（33.01秒）。今回の失敗なし。以下は過去の試験履歴。前回は Python 123件成功。制限環境で Zig が Unexpected で終了し、ホスト C++ 2件は単独再実行で合格。以下は前回の102件の試験履歴。比較ツールの旧形式限定と評価時の未定義 np を修正。Windows 子プロセス異常後の再実行で Python 100件が合格。Zig がメモリ不足で失敗したホスト2件は python -m pytest -q Tests/test_firmware.py で別途合格（.cache/cpp.log）。模擬26走の原本からの全指標再計算と報告値の不一致検出も確認。ビルドは3構成成功。Robot は未登録鍵の Passive、Bridge は xiao。ローカルの .cache 内に host.log、recheck-motion2350.log、recheck-single.log、recheck-xiao.log がある。ビルド ID は Robot/identity.py によるソース・フラグ由来の値。ファームウェアの真正性や性能の証拠には使わない。
+最新のローカル試験は154件一括合格（36.56秒、OPENBLAS_NUM_THREADS=1）。Windows のコンパイラ起動失敗とメモリ不足のため Robot は -j 1 で再試行。Robot 2構成と Bridge が成功。App.benchmark.build_info で実生成物の single / dual と共通ソース ID 016fbd59f186e166 を確認（.cache/mode-robot.log、.cache/retry-xiao.log）。以下は過去の試験履歴。前回は Python 123件成功。制限環境で Zig が Unexpected で終了し、ホスト C++ 2件は単独再実行で合格。以下は前回の102件の試験履歴。比較ツールの旧形式限定と評価時の未定義 np を修正。Windows 子プロセス異常後の再実行で Python 100件が合格。Zig がメモリ不足で失敗したホスト2件は python -m pytest -q Tests/test_firmware.py で別途合格（.cache/cpp.log）。模擬26走の原本からの全指標再計算と報告値の不一致検出も確認。ビルドは3構成成功。Robot は未登録鍵の Passive、Bridge は xiao。ローカルの .cache 内に host.log、recheck-motion2350.log、recheck-single.log、recheck-xiao.log がある。ビルド ID は Robot/identity.py によるソース・フラグ由来の値。ファームウェアの真正性や性能の証拠には使わない。
 
 |環境|静的 RAM 使用 B|Flash 使用 B|生成物またはビルド ID|
 |---|---:|---:|---|
