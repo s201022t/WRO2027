@@ -84,6 +84,16 @@ tune は鍵登録済み Track の固定軌道、保存済み基準設定、起�
 
 ## 中断、復旧、共有
 
+機体の電源断などで通常の再開ができず、PC に全量転送済みのログを救出したい場合は、次を実行する。
+
+```powershell
+python -m App.session recover --board <機体ID> --profile track01
+```
+
+対象は V2 の RECEIVE、ACK、EVALUATE で中断した記録。保存済みの bin、または全ブロックがそろった part から、機体の全体 CRC と走行情報を照合して `Logs/<board>/<profile>/recovered/` に bin・CSV・JSON を作成する。part の復旧には受信予定サイズを記録した新版の checkpoint が必要。未受信の行や機体 RAM にしかなかった記録は復元できない。
+
+この操作は無線接続・ACK・試験再開・設定変更を行わない。元ファイルと checkpoint は保持する。復旧結果は点検用で、採用判定や新たな試行として登録しない。同じ起動のまま通常の受信を再開できる場合は元の collect または tune コマンドを使う。
+
 中断した tune を取り消す場合は `python -m App.session restore --board <機体ID> --profile track01 --plan plan.json` を使う。同一の起動・機体・プラン・保存世代で、保留ログがなく、現在値が既知の場合のみ基準設定に戻して読戻す。試走・採用は行わない。旧版の checkpoint は再開できない。原本を保全し、設定を点検後に新しい profile を使う。SAVE 直前には全原本から内部指標を再計算し、校正と試行順も照合する。
 
 * 原本、CSV、メタデータ、checkpoint は `Logs/<board>/<profile>/`、SQLite と候補モデルは `Models/local/<board>/<profile>/`。CRC32、SHA-256、機体・起動・走行 ID、設定を照合し、保存済みファイルの検査後に ACK する。PC 停止や切断時は同じ機体・引数・プランで再実行する。別機体、別起動、異なる設定、破損時は上書きせず点検する。途中の無線設定は電源再投入で最後の保存設定へ戻る。機体 RAM にしかない未転送分は機体電源断で失われるため、未受信のまま電源を切らない。安全上の電源遮断を最優先する。

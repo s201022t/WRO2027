@@ -233,6 +233,53 @@ def test_disk_failure_cannot_ack_and_boot_change_cannot_resume(tmp_path, monkeyp
     assert dev.actions == [Op.ACK]
 
 
+@pytest.mark.parametrize("stage", ["part", "bin", "ack", "evaluate", "short", "crc", "foreign", "changed"])
+def test_offline_recovery_never_acknowledges_or_advances(tmp_path, monkeypatch, stage):
+    from argparse import Namespace
+    from App.session import run
+    dev = Device()
+    dev.session = Session(tmp_path, BOARD, "archive", plan=PLAN)
+    original = records.atomic
+    def interrupt(path, raw, **kwargs):
+        if ((stage in ("part", "short", "crc", "foreign") and path.suffix == ".bin")
+                or (stage == "bin" and path.suffix == ".csv")
+                or (stage in ("ack", "changed") and path.name == "checkpoint.json"
+                    and json.loads(raw)["state"]["phase"] == "EVALUATE")
+                or (stage == "evaluate" and path.parent.name == "analysis")):
+            raise OSError("interrupted")
+        original(path, raw, **kwargs)
+    monkeypatch.setattr(records, "atomic", interrupt)
+    with pytest.raises(OSError, match="interrupted"):
+        asyncio.run(dev.session.sync(dev))
+    monkeypatch.setattr(records, "atomic", original)
+    monkeypatch.setattr(wire, "ROOT", tmp_path)
+    monkeypatch.setattr(wire, "connect", lambda *_: pytest.fail("unexpected BLE connection"))
+    folder = dev.session.folder
+    if stage in ("short", "crc", "foreign"):
+        path = next(folder.glob("*.part"))
+        raw = bytearray(path.read_bytes())
+        raw[0 if stage == "foreign" else -1] ^= 1
+        path.write_bytes(raw[:-8] if stage == "short" else raw)
+    if stage == "changed":
+        next(folder.glob("*.csv")).write_bytes(b"changed")
+    def snapshot():
+        return {p.name: p.read_bytes() for p in folder.iterdir() if p.is_file()}
+    before, writes = snapshot(), dev.actions.copy()
+    args = Namespace(action="recover", board=BOARD, profile="archive")
+    if stage in ("short", "crc", "foreign", "changed"):
+        with pytest.raises(ValueError):
+            asyncio.run(run(args))
+        assert not list((folder / "recovered").glob("*.bin"))
+    else:
+        for _ in range(2):
+            assert asyncio.run(run(args)) == 0
+        path = next((folder / "recovered").glob("*.json"))
+        assert path.with_suffix(".bin").read_bytes() == dev.payload
+        meta = records.verify(path.with_suffix(""), records.sha(path.read_bytes()))
+        assert meta["trial_number"] == 1 and meta["conditions"] == PLAN["conditions"]
+    assert before == snapshot() and dev.actions == writes
+
+
 def test_no_wrong_board_or_out_of_range_write(tmp_path):
     dev = Device()
     dev.s = replace(dev.s, board=b"87654321")
