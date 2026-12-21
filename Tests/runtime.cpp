@@ -4,6 +4,7 @@
 #include "log_format.h"
 #include <cassert>
 #include <cstdio>
+#include <initializer_list>
 #include <thread>
 
 static void safety() {
