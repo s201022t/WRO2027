@@ -148,18 +148,28 @@ def run_base(folder, s):
     return folder / f"run_{s.board.hex()}_{s.boot.hex() or 'legacy'}_{s.uid:08x}"
 
 
-async def download(link, s, partial, progress):
-    header = s.build + s.board + s.boot + struct.pack("<III", s.uid, s.total, s.log_crc)
+def partial_header(s):
+    return s.build + s.board + s.boot + struct.pack("<III", s.uid, s.total, s.log_crc)
+
+
+def read_blocks(file, s):
     blob = bytearray()
+    header = partial_header(s)
+    if file.read(len(header)) == header:
+        while len(blob) < s.total:
+            n = min(512, s.total-len(blob))
+            b = file.read(n)
+            if len(b) != n or file.read(4) != struct.pack("<I", zlib.crc32(b)):
+                break
+            blob.extend(b)
+    return blob
+
+
+async def download(link, s, partial, progress):
+    header = partial_header(s)
     with partial.open("a+b") as file:
         file.seek(0)
-        if file.read(len(header)) == header:
-            while len(blob) < s.total:
-                n = min(512, s.total-len(blob))
-                b = file.read(n)
-                if len(b) != n or file.read(4) != struct.pack("<I", zlib.crc32(b)):
-                    break
-                blob.extend(b)
+        blob = read_blocks(file, s)
         if not blob:
             file.truncate(0)
             file.write(header)
@@ -202,6 +212,12 @@ async def receive(link, s, folder, progress=lambda x: None, *, context=None):
             raise ValueError("同一 ID の異なるログ。上書きを中止")
     else:
         blob = await download(link, s, partial, progress)
+    meta = persist(base, s, blob, context)
+    partial.unlink(missing_ok=True)
+    return base, meta
+
+
+def persist(base, s, blob, context, *, source=None, expected_hash=None):
     meta, rows = unpack(blob, s.uid, s.protocol)
     if (meta["mode"] not in ((1, 2) if s.selected == 4 else (s.selected,))
             or (s.selected == 4) != ("session" in meta)):
@@ -215,9 +231,16 @@ async def receive(link, s, folder, progress=lambda x: None, *, context=None):
                 device_crc32=s.log_crc if s.protocol == 2 else None, units=UNITS,
                 target_mm=s.distance, target_deg=s.angle, duration_s=s.duration,
                 csv_sha256=sha(contents))
-    atomic(binary, blob, immutable=True)
+    digest = sha(encode(meta))
+    if expected_hash is not None and digest != expected_hash:
+        raise ValueError("復旧対象のメタデータが一致しません")
+    if source is not None:
+        for ext, raw in ((".csv", contents), (".json", encode(meta))):
+            path = source.with_suffix(ext)
+            if path.exists() and path.read_bytes() != raw:
+                raise ValueError(f"既存の {ext} と原本が一致しません")
+    atomic(base.with_suffix(".bin"), blob, immutable=True)
     atomic(base.with_suffix(".csv"), contents, immutable=True)
     write_json(base.with_suffix(".json"), meta, immutable=True)
-    verify(base, sha(encode(meta)))
-    partial.unlink(missing_ok=True)
-    return base, meta
+    verify(base, digest)
+    return meta

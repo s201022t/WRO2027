@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import struct
+from types import SimpleNamespace
 import zlib
 
 from .communication import records, wire
@@ -367,9 +368,11 @@ class Session:
                         continue
                     await asyncio.sleep(.4)
                     continue
-                self.checkpoint("RECEIVE", uid=s.uid, log_crc=s.log_crc, received_at=now(), diagnostics=diag)
+                self.checkpoint("RECEIVE", uid=s.uid, log_crc=s.log_crc, total=s.total,
+                                received_at=now(), diagnostics=diag)
             elif phase == "RECEIVE":
-                require(s.uid == d["uid"] and s.log_crc == d["log_crc"], "受信中にログが変化しました")
+                require(s.uid == d["uid"] and s.log_crc == d["log_crc"]
+                        and s.total == d.get("total", s.total), "受信中にログが変化しました")
                 base, meta = await records.receive(link, s, self.folder, context=self.context())
                 self.checkpoint("ACK", base=base.name, metadata_hash=sha(encode(meta)))
             elif phase == "ACK":
@@ -387,6 +390,38 @@ class Session:
                 self.evaluate()
             else:
                 raise ValueError("中断状態が不明です")
+
+    def recover(self):
+        """Copy a complete local V2 recording without acknowledging or advancing the trial."""
+        d = self.state
+        require(d["phase"] in ("RECEIVE", "ACK", "EVALUATE") and d["protocol"] == 2,
+                "復旧対象は受信中・ACK待ち・評価待ちの V2 ログです")
+        selected, distance, angle, duration = d["route"]
+        s = SimpleNamespace(protocol=2, board=bytes.fromhex(self.board), boot=bytes.fromhex(d["boot"]),
+                            uid=d["uid"], firmware=d["firmware"], build=d["firmware"].encode("ascii"),
+                            log_crc=d["log_crc"], selected=selected, distance=distance,
+                            angle=angle, duration=duration)
+        source = records.run_base(self.folder, s)
+        binary = source.with_suffix(".bin")
+        if binary.exists():
+            blob = binary.read_bytes()
+            s.total = d.get("total", len(blob))
+        else:
+            s.total = d.get("total", 0)
+            require(32 <= s.total <= 448032, "受信予定サイズが不明です")
+            with source.with_suffix(".part").open("rb") as file:
+                blob = records.read_blocks(file, s)
+                require(not file.read(1), "部分ファイルの余剰データまたは破損")
+        require(32 <= s.total <= 448032 and len(blob) == s.total and zlib.crc32(blob) == s.log_crc,
+                "未受信データまたは CRC 不一致。復旧できません")
+        expected = None
+        if d["phase"] != "RECEIVE":
+            require(source.name == d["base"], "復旧対象の走行が異なります")
+            expected = d["metadata_hash"]
+        dest = self.folder / "recovered" / source.name
+        dest.parent.mkdir(exist_ok=True)
+        records.persist(dest, s, blob, self.context(), source=source, expected_hash=expected)
+        return dest
 
     def finish(self):
         d = self.state
@@ -524,6 +559,14 @@ async def run(args):
         return 0
     require(re.fullmatch("[0-9a-f]{16}", args.board), "board は16桁の16進数です")
     with owner(wire.ROOT / "Logs" / args.board):
+        if args.action == "recover":
+            require(re.fullmatch("[A-Za-z0-9_-]{1,64}", args.profile), "profile 名が不正です")
+            path = wire.ROOT / "Logs" / args.board / args.profile / "checkpoint.json"
+            contract = json.loads(path.read_bytes())["state"]["contract"]
+            session = Session(wire.ROOT, args.board, args.profile, plan=contract["plan"],
+                              runs=contract["runs"], conditions=contract.get("conditions"))
+            print("ローカル復旧のみ。機体状態・ACK は未確認", session.recover())
+            return 0
         planned = args.action in ("tune", "restore")
         plan = json.loads(args.plan.read_text("utf-8-sig")) if planned else None
         require(not planned or isinstance(plan, dict), "plan が必要です")
@@ -555,6 +598,9 @@ async def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
+    recovery = actions.add_parser("recover", help="完全受信済みの原本をオフライン復旧")
+    recovery.add_argument("--board", required=True, type=str.lower)
+    recovery.add_argument("--profile", required=True)
     verify = actions.add_parser("verify", help="共有評価をオフラインで再検証")
     verify.add_argument("directory", type=Path)
     verify.add_argument("--board", required=True, type=str.lower)
